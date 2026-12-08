@@ -187,6 +187,10 @@ func decodeTail(reader io.Reader, framing swarm.LogFraming, maxBytes int64, maxL
 	entries := make([]LogEntryResponse, 0)
 	for {
 		entry, err := decoder.Next()
+		var interrupted *logTransportInterruption
+		if errors.As(err, &interrupted) {
+			return nil, errMalformedLogData
+		}
 		if errors.Is(err, io.EOF) {
 			return entries, nil
 		}

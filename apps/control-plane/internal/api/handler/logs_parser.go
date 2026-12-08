@@ -22,6 +22,20 @@ type pendingLogLine struct {
 	lastSeq uint64
 }
 
+// Streaming transport loss is retryable. Snapshots retain their historical
+// rejection of an incomplete response; the tail caller maps this typed marker
+// back to its existing malformed-snapshot contract without leaking the cause.
+type logTransportInterruption struct{ cause error }
+
+func (*logTransportInterruption) Error() string   { return "runtime log transport interrupted" }
+func (e *logTransportInterruption) Unwrap() error { return e.cause }
+func logReadInterruption(count int, err error) error {
+	if count > 0 || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &logTransportInterruption{cause: err}
+	}
+	return err
+}
+
 type logDecoder struct {
 	reader         *bufio.Reader
 	maxEntryBytes  int64
@@ -33,6 +47,7 @@ type logDecoder struct {
 	bufferedStream string
 	bufferedChunk  []byte
 	eof            bool
+	pendingErr     error
 }
 
 func newLogDecoder(reader io.Reader, framing swarm.LogFraming, maxEntryBytes, maxTotalBytes int64) (*logDecoder, error) {
@@ -70,6 +85,11 @@ func (d *logDecoder) Next() (LogEntryResponse, error) {
 		if d.eof {
 			return LogEntryResponse{}, io.EOF
 		}
+		if d.pendingErr != nil {
+			err := d.pendingErr
+			d.pendingErr = nil
+			return LogEntryResponse{}, err
+		}
 		err := d.readMultiplexed()
 		if errors.Is(err, io.EOF) {
 			d.flushPending()
@@ -84,15 +104,15 @@ func (d *logDecoder) Next() (LogEntryResponse, error) {
 
 func (d *logDecoder) readMultiplexed() error {
 	header := make([]byte, 8)
-	count, err := io.ReadFull(d.reader, header)
+	count, err := readLogField(d.reader, header)
 	if errors.Is(err, io.EOF) && count == 0 {
 		return io.EOF
 	}
-	if err != nil {
-		if count == 0 && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return err
+	if err != nil && count < len(header) {
+		if errors.Is(err, io.EOF) {
+			return errMalformedLogData
 		}
-		return errMalformedLogData
+		return logReadInterruption(count, err)
 	}
 	if (header[0] < 1 || header[0] > 3) || header[1] != 0 || header[2] != 0 || header[3] != 0 {
 		return errMalformedLogData
@@ -107,16 +127,22 @@ func (d *logDecoder) readMultiplexed() error {
 	if size > d.maxEntryBytes {
 		return errLogPayloadLimit
 	}
+	if err != nil {
+		return logReadInterruption(count, err)
+	}
 	if err := d.noteBytes(size); err != nil {
 		return err
 	}
 	payload := make([]byte, size)
-	count, err = io.ReadFull(d.reader, payload)
-	if err != nil {
-		if count == 0 && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return err
+	count, err = readLogField(d.reader, payload)
+	if err != nil && count < len(payload) {
+		if errors.Is(err, io.EOF) {
+			return errMalformedLogData
 		}
-		return errMalformedLogData
+		return logReadInterruption(count, err)
+	}
+	if err != nil {
+		d.pendingErr = logReadInterruption(count, err)
 	}
 	if header[0] == 3 {
 		return errRuntimeLogUpstream
@@ -126,6 +152,37 @@ func (d *logDecoder) readMultiplexed() error {
 		stream = "stderr"
 	}
 	return d.consume(stream, payload)
+}
+
+// Unlike io.ReadFull, preserve the underlying EOF exactly. A completed HTTP
+// body ending inside a Docker field is malformed framing; an HTTP transport
+// that itself reports unexpected EOF/reset is an upstream interruption. Do not
+// turn the latter into a nonretryable log-contract error. Fields and no-progress
+// reads remain bounded; a clean boundary EOF is handled only by the header.
+func readLogField(reader io.Reader, field []byte) (int, error) {
+	total, empty := 0, 0
+	for total < len(field) {
+		n, err := reader.Read(field[total:])
+		total += n
+		if total == len(field) {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return total, err
+			}
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			empty++
+			if empty >= 100 {
+				return total, io.ErrNoProgress
+			}
+		} else {
+			empty = 0
+		}
+	}
+	return total, nil
 }
 
 func (d *logDecoder) noteBytes(size int64) error {
