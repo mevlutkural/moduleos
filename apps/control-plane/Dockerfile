@@ -6,8 +6,8 @@
 #
 # The context is restricted by apps/control-plane/Dockerfile.dockerignore.
 
-# golang:1.26.11-trixie (multi-architecture index)
-FROM --platform=$BUILDPLATFORM golang:1.26.11-trixie@sha256:fa340cb59ebeb1d53ac1cccfc334201d938fe5f3458003cccb767096d8e032b8 AS builder
+# golang:1.26.12-trixie (multi-architecture index)
+FROM --platform=$BUILDPLATFORM golang:1.26.12-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9 AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH
