@@ -130,6 +130,9 @@ func (r *Reconciler) enqueue(ctx context.Context, name string, wait bool) {
 	if name == "" || r.stopping.Load() {
 		return
 	}
+	// The queue and pending set outlive the caller. API route parameters alias
+	// request memory that Fiber reuses, so retain an independent copy.
+	name = strings.Clone(name)
 	r.queueMu.Lock()
 	if _, exists := r.pending[name]; exists {
 		r.queueMu.Unlock()
