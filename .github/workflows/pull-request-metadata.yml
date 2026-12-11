@@ -1,0 +1,75 @@
+name: Pull request metadata
+
+# pull_request_target gives fork and Dependabot pull requests a token that can
+# write metadata. Never check out or run pull request code in this workflow.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+concurrency:
+  group: pull-request-metadata-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  metadata:
+    name: Assign and label
+    if: github.event.action != 'edited' || github.event.changes.title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Set assignee, labels, and milestone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          TITLE: ${{ github.event.pull_request.title }}
+          MILESTONE: ${{ github.event.pull_request.milestone.title }}
+        run: |
+          issue="repos/$REPO/issues/$NUMBER"
+          gh api --method POST "$issue/assignees" -f "assignees[]=$OWNER" --silent
+
+          # Use the only open milestone. Dependency updates and pull requests
+          # that already have a milestone are left to the maintainer.
+          if [[ -z "$MILESTONE" && "$AUTHOR" != 'dependabot[bot]' && "$ACTION" =~ ^(opened|reopened)$ ]]; then
+            open="$(gh api "repos/$REPO/milestones?state=open")"
+            if [[ "$(jq length <<<"$open")" == 1 ]]; then
+              gh api --method PATCH "$issue" -F "milestone=$(jq '.[0].number' <<<"$open")" --silent
+              MILESTONE="$(jq -r '.[0].title' <<<"$open")"
+            fi
+          fi
+
+          labels=()
+          if [[ "$MILESTONE" == *Genesis ]]; then
+            labels+=(release/genesis)
+          fi
+          case "$TITLE" in
+            'fix(security)'*) labels+=(security) ;;
+            fix*) labels+=(bug) ;;
+            docs*) labels+=(documentation) ;;
+            feat* | perf* | refactor* | test* | ci*) labels+=(enhancement) ;;
+          esac
+          files="$(gh api --paginate "repos/$REPO/pulls/$NUMBER/files" -q '.[].filename')"
+          while IFS= read -r file; do
+            case "$file" in
+              apps/control-plane/* | deploy/* | docs/control-plane/* | packages/*) labels+=(area/control-plane) ;;
+              .github/* | scripts/*) labels+=(area/ci) ;;
+              go.mod | go.sum) labels+=(dependencies) ;;
+            esac
+          done <<<"$files"
+
+          # Only add labels, so labels set by hand are kept.
+          if ((${#labels[@]})); then
+            printf '%s\n' "${labels[@]}" | jq -Rn '{labels: ([inputs] | unique)}' |
+              gh api --method POST "$issue/labels" --input - --silent
+          fi

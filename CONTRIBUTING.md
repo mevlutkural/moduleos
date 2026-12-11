@@ -52,6 +52,10 @@ A pull request should explain:
 3. Risk, compatibility, security, and operational impact.
 4. How the change was verified.
 
+The assignee, labels, and milestone are set automatically. Labels come from the
+title's Conventional Commits type and the changed paths, and maintainers may
+adjust them.
+
 Maintainers may request that an oversized pull request be split before review.
 Approval does not replace passing required checks.
 
