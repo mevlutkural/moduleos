@@ -926,7 +926,8 @@ func (s *SQLiteStore) FinalizeApplicationDeletion(ctx context.Context, appID str
 func (s *SQLiteStore) PersistReconcileDiagnostics(ctx context.Context, appID string, generation int64, code, message string, retryable bool, attempt int) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE applications SET reconcile_error_code = ?,
 		reconcile_error_message = ?, reconcile_retryable = ?, reconcile_attempt = ?,
-		observed_state = CASE WHEN ? = '' THEN 'reconciling' WHEN ? = 1 THEN 'degraded' ELSE 'failed' END,
+		observed_state = CASE WHEN deletion_timestamp IS NOT NULL THEN 'deleting'
+			WHEN ? = '' THEN 'reconciling' WHEN ? = 1 THEN 'degraded' ELSE 'failed' END,
 		status = CASE WHEN ? <> '' AND ? = 0 THEN 'failed' ELSE status END,
 		last_reconciled_at = ?, updated_at = ? WHERE id = ? AND desired_generation = ?`,
 		code, truncateSafeMessage(message), boolToInt(retryable), attempt,
