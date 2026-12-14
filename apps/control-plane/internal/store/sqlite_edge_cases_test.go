@@ -297,6 +297,32 @@ func TestReconcileDiagnosticsStateAndCAS(t *testing.T) {
 	}
 }
 
+func TestReconcileDiagnosticsPreserveDeletingState(t *testing.T) {
+	st := newInternalTestStore(t)
+	ctx := context.Background()
+	app := createInternalTestApp(t, st, "diagnostics-deleting-app")
+	deleting, err := st.CreateDeletionIntent(ctx, app.Name, app.DesiredGeneration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, diagnostic := range []struct {
+		code      string
+		retryable bool
+	}{{"", false}, {"runtime_unavailable", true}, {"invalid_desired_spec", false}} {
+		if err := st.PersistReconcileDiagnostics(ctx, app.ID, deleting.DesiredGeneration, diagnostic.code, "deletion pending", diagnostic.retryable, 1); err != nil {
+			t.Fatal(err)
+		}
+		current, err := st.GetApplicationByID(ctx, app.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.ObservedState != ObservedStateDeleting || current.DeletionTimestamp == nil || current.DesiredGeneration != deleting.DesiredGeneration {
+			t.Fatalf("diagnostics %q during deletion = state %q generation %d, want deleting generation %d",
+				diagnostic.code, current.ObservedState, current.DesiredGeneration, deleting.DesiredGeneration)
+		}
+	}
+}
+
 func TestDeploymentStateTransitionsAndCAS(t *testing.T) {
 	st := newInternalTestStore(t)
 	ctx := context.Background()
