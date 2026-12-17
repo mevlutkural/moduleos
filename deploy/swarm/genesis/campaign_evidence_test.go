@@ -8,9 +8,48 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// Other lanes append events at the same time. The scheduler must continue from
+// the recorded time of its own event, as the offline reader does.
+func TestCampaignSinkReturnsTheTimeOfItsOwnEvent(t *testing.T) {
+	var data bytes.Buffer
+	s := campaignSink{w: &data, run: "genesis-aaaaaaaaaaaaaaaa", clock: realCampaignClock{}, start: time.Now(), chunkFirst: 1}
+	returned := make(chan int64, 200)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				at, e := s.emitAt(CampaignEvent{Type: "prepared"})
+				if e != nil {
+					t.Error(e)
+				}
+				returned <- at
+			}
+		})
+	}
+	wg.Wait()
+	close(returned)
+	recorded := map[int64]int{}
+	for _, line := range bytes.Split(bytes.TrimSpace(data.Bytes()), []byte("\n")) {
+		var e CampaignEvent
+		if decodeLab(line, &e) != nil {
+			t.Fatal("fixture")
+		}
+		recorded[e.ElapsedNS]++
+	}
+	for at := range returned {
+		recorded[at]--
+	}
+	for at, n := range recorded {
+		if n != 0 {
+			t.Fatal("returned the time of another event", at, n)
+		}
+	}
+}
 
 func TestCampaignChunkBindsExactLinesAndCasePayloadUsesSameCanonicalForm(t *testing.T) {
 	var data bytes.Buffer

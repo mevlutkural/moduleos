@@ -11,6 +11,22 @@ import (
 	"unicode"
 )
 
+// OpenEvidence opens a bounded regular evidence file. It never blocks, so a
+// named pipe is refused instead of waiting for a writer.
+func OpenEvidence(path string) (*os.File, int64, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, 0, ErrEvidence
+	}
+	f := os.NewFile(uintptr(fd), "evidence")
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxCampaignEvidence {
+		f.Close()
+		return nil, 0, ErrEvidence
+	}
+	return f, info.Size(), nil
+}
+
 func CredentialFile(path string) (Credential, error) {
 	before, err := os.Lstat(path)
 	if err != nil || !before.Mode().IsRegular() {

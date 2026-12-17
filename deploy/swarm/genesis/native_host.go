@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +52,17 @@ type nativeState struct {
 	Uncached        bool                `json:"uncached"`
 	WriteFailed     bool                `json:"write_failed"`
 }
+
+// ownerLabels carry the random lease of this one fault, so a resource with the
+// same name and run is not mistaken for the one this fault created, also when
+// the agent stopped before it could record the new identity.
+func (s *nativeState) ownerLabels() map[string]string {
+	return map[string]string{"io.moduleos.genesis.run": s.Run, "io.moduleos.genesis.lease": s.Lease}
+}
+func (s *nativeState) owns(labels map[string]string) bool {
+	return digest.MatchString(s.Lease) && labels["io.moduleos.genesis.run"] == s.Run && labels["io.moduleos.genesis.lease"] == s.Lease
+}
+
 type nativeFileIdentity struct {
 	Device uint64 `json:"device"`
 	Inode  uint64 `json:"inode"`
@@ -89,9 +101,22 @@ func cloneSpec(s swarm.ServiceSpec) swarm.ServiceSpec {
 func (n *nativeFaultHost) path(id ScenarioID) string {
 	return filepath.Join(n.h.g.StateDir, "native-"+string(id)+".json")
 }
+
+// discardStaged removes a staging file that a stopped writer never renamed. Only
+// the renamed file is state, and no effect starts before its rename, so the
+// abandoned bytes decide nothing. The caller holds the writer lock.
+func discardStaged(path string) error {
+	if e := os.Remove(path); e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	return nil
+}
 func savePrivate(path string, value any) error {
 	b, e := json.Marshal(value)
 	if e != nil {
+		return e
+	}
+	if e = discardStaged(path + ".next"); e != nil {
 		return e
 	}
 	f, e := os.OpenFile(path+".next", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -595,11 +620,11 @@ func (n *nativeFaultHost) restoreCopy(ctx context.Context, s *nativeState) error
 	if _, e = n.h.cli.VolumeInspect(ctx, s.VolumeName, client.VolumeInspectOptions{}); !errdefs.IsNotFound(e) {
 		return errors.New("native_restore_exists")
 	}
-	v, e := n.h.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: s.VolumeName, Driver: "local", Labels: map[string]string{"io.moduleos.genesis.run": s.Run}})
+	v, e := n.h.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: s.VolumeName, Driver: "local", Labels: s.ownerLabels()})
 	if e != nil {
 		return e
 	}
-	if v.Volume.Name != s.VolumeName || v.Volume.Labels["io.moduleos.genesis.run"] != s.Run {
+	if v.Volume.Name != s.VolumeName || !s.owns(v.Volume.Labels) {
 		return errors.New("native_restore_owner")
 	}
 	dst, vid, e := n.volume(ctx, s.VolumeName)
@@ -645,7 +670,7 @@ func (n *nativeFaultHost) rotate(ctx context.Context, s *nativeState) error {
 	if _, e = n.h.cli.SecretInspect(ctx, name, client.SecretInspectOptions{}); !errdefs.IsNotFound(e) {
 		return errors.New("native_secret_exists")
 	}
-	v, e := n.h.cli.SecretCreate(ctx, client.SecretCreateOptions{Spec: swarm.SecretSpec{Annotations: swarm.Annotations{Name: name, Labels: map[string]string{"io.moduleos.genesis.run": s.Run}}, Data: []byte(key.value)}})
+	v, e := n.h.cli.SecretCreate(ctx, client.SecretCreateOptions{Spec: swarm.SecretSpec{Annotations: swarm.Annotations{Name: name, Labels: s.ownerLabels()}, Data: []byte(key.value)}})
 	if e != nil || !swarmID.MatchString(v.ID) {
 		return errors.New("native_secret_create")
 	}
@@ -870,6 +895,109 @@ func (n *nativeFaultHost) reverse(ctx context.Context, s *nativeState) error {
 	return n.persist(s)
 }
 
+// settle finishes a reversal that will never be committed. Swarm accepts the
+// original spec before the outgoing task stops, so recovery must first see the
+// original mount in the running task. Then it removes what the aborted case
+// left behind. It is repeated by the caller until it succeeds.
+func (n *nativeFaultHost) settle(ctx context.Context, s *nativeState) error {
+	if s.Scenario != SocketLoss && s.Scenario != Restore && s.Scenario != Rotation {
+		return nil
+	}
+	if _, reason := n.h.identity(ctx); reason != "ok" {
+		return errors.New("native_not_settled")
+	}
+	if specHash(n.h.controlSpec) != specHash(s.Before) {
+		return errors.New("native_not_settled")
+	}
+	x, e := n.h.cli.ContainerInspect(ctx, n.h.controlContainer, client.ContainerInspectOptions{})
+	if e != nil || x.Container.Config == nil {
+		return errors.New("native_not_settled")
+	}
+	mounted := func(target string, match func(string, string) bool) bool {
+		for _, m := range x.Container.Mounts {
+			if m.Destination == target {
+				return match(m.Name, m.Source)
+			}
+		}
+		return false
+	}
+	switch s.Scenario {
+	case SocketLoss:
+		if !mounted("/var/run/docker.sock", func(_, source string) bool { return nativeSameSocket(source, "/var/run/docker.sock") }) {
+			return errors.New("native_not_settled")
+		}
+		if n.relay != nil {
+			n.relay.Close()
+			n.relay = nil
+		}
+	case Restore:
+		if !mounted("/var/lib/moduleos", func(name, _ string) bool { return name == s.OriginalVolume }) {
+			return errors.New("native_not_settled")
+		}
+		// A recreated volume has the same name. Then the copy may be the only
+		// intact database, so it stays.
+		if _, identity, e := n.volume(ctx, s.OriginalVolume); e != nil || identity != n.h.g.NativeHost.DataVolume {
+			return errors.New("native_volume_changed")
+		}
+		return n.removeRestoreCopy(ctx, s)
+	case Rotation:
+		task, e := n.h.cli.TaskInspect(ctx, x.Container.Config.Labels["com.docker.swarm.task.id"], client.TaskInspectOptions{})
+		if e != nil || task.Task.ServiceID != n.h.g.ControlServiceID || task.Task.Spec.ContainerSpec == nil || !reflect.DeepEqual(task.Task.Spec.ContainerSpec.Secrets, s.Before.TaskTemplate.ContainerSpec.Secrets) {
+			return errors.New("native_not_settled")
+		}
+		return n.removeRotatedSecret(ctx, s)
+	}
+	return nil
+}
+
+// removeRestoreCopy removes the uncommitted copy and the stopped control-plane
+// containers that still reference it. Nothing is forced.
+func (n *nativeFaultHost) removeRestoreCopy(ctx context.Context, s *nativeState) error {
+	if s.VolumeName == "" {
+		return nil
+	}
+	if s.VolumeName != s.Run+"-restore" || s.VolumeName == s.OriginalVolume {
+		return errors.New("native_restore_owner")
+	}
+	v, e := n.h.cli.VolumeInspect(ctx, s.VolumeName, client.VolumeInspectOptions{})
+	if errdefs.IsNotFound(e) {
+		return nil
+	}
+	if e != nil || v.Volume.Name != s.VolumeName || v.Volume.Driver != "local" || !s.owns(v.Volume.Labels) {
+		return errors.New("native_restore_owner")
+	}
+	users, e := n.h.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("volume", s.VolumeName)})
+	if e != nil {
+		return e
+	}
+	for _, c := range users.Items {
+		if c.State == "running" || c.Labels["com.docker.swarm.service.id"] != n.h.g.ControlServiceID {
+			return errors.New("native_volume_in_use")
+		}
+		if _, e = n.h.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{}); e != nil && !errdefs.IsNotFound(e) {
+			return e
+		}
+	}
+	_, e = n.h.cli.VolumeRemove(ctx, s.VolumeName, client.VolumeRemoveOptions{})
+	return e
+}
+
+func (n *nativeFaultHost) removeRotatedSecret(ctx context.Context, s *nativeState) error {
+	if !s.EffectStarted {
+		return nil
+	}
+	name := s.Run + "-api-key"
+	v, e := n.h.cli.SecretInspect(ctx, name, client.SecretInspectOptions{})
+	if errdefs.IsNotFound(e) {
+		return nil
+	}
+	if e != nil || v.Secret.Spec.Name != name || !s.owns(v.Secret.Spec.Labels) || s.Secret != "" && v.Secret.ID != s.Secret {
+		return errors.New("native_secret_owner")
+	}
+	_, e = n.h.cli.SecretRemove(ctx, v.Secret.ID, client.SecretRemoveOptions{})
+	return e
+}
+
 func nativeDirectoryHash(path string) (string, error) {
 	root, e := os.OpenRoot(path)
 	if e != nil {
@@ -943,6 +1071,11 @@ func (n *nativeFaultHost) execute(ctx context.Context, req NativeRequest) (r Nat
 	if n.closed || !req.valid(g.RunID) || !n.h.dedicatedHost() {
 		return
 	}
+	// After a takeover the previous controller may still be alive. Recovery and
+	// the watchdogs only observe and reverse; nothing may start or commit.
+	if n.h.recovery && req.Operation != NativeObserve && req.Operation != NativeReverse {
+		return
+	}
 	if req.Operation == NativePreflight {
 		if n.preflight(ctx) == nil {
 			o, reason := n.h.identity(ctx)
@@ -1002,7 +1135,9 @@ func (n *nativeFaultHost) execute(ctx context.Context, req NativeRequest) (r Nat
 	case NativeInject:
 		e = n.inject(ctx, s)
 	case NativeReverse:
-		e = n.reverse(ctx, s)
+		if e = n.reverse(ctx, s); e == nil && n.h.recovery && s.Stage == "restored" {
+			e = n.settle(ctx, s)
+		}
 	case NativeResume:
 		if s.Scenario != SocketLoss || !s.EffectStarted || n.relay == nil {
 			e = errors.New("native_scope_invalid")
@@ -1123,8 +1258,14 @@ func (n *nativeFaultHost) armTimer(s *nativeState) {
 	if e != nil {
 		return
 	}
-	id := s.Scenario
-	n.timers[id] = time.AfterFunc(max(0, time.Until(expires)), func() {
+	n.watch(s.Scenario, max(0, time.Until(expires)), 2*time.Second)
+}
+
+// watch reverses a fault whose lease expired. The Engine can refuse while it is
+// restarting, so a failed attempt is repeated until the fault is reversed or the
+// agent stops. The caller holds the agent lock.
+func (n *nativeFaultHost) watch(id ScenarioID, delay, retry time.Duration) {
+	n.timers[id] = time.AfterFunc(delay, func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if n.closed {
@@ -1134,7 +1275,10 @@ func (n *nativeFaultHost) armTimer(s *nativeState) {
 		defer stop()
 		state, e := n.state(id)
 		if e == nil && state.Stage != "committed" {
-			_ = n.reverse(ctx, state)
+			e = n.reverse(ctx, state)
+		}
+		if e != nil {
+			n.watch(id, retry, min(2*retry, time.Minute))
 		}
 	})
 }

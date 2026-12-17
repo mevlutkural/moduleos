@@ -47,17 +47,13 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	if e != nil {
 		return refuse()
 	}
-	input, e := os.Open(path)
+	input, size, e := genesis.OpenEvidence(path)
 	if e != nil {
 		return refuse()
 	}
 	defer input.Close()
-	s, e := input.Stat()
-	if e != nil || !s.Mode().IsRegular() || s.Size() > genesis.MaxCampaignEvidence {
-		return refuse()
-	}
 	if gate {
-		result := genesis.CheckCampaignGate(io.NewSectionReader(input, 0, s.Size()), g, genesis.ControllerMode(mode), bundle, trust)
+		result := genesis.CheckCampaignGate(io.NewSectionReader(input, 0, size), g, genesis.ControllerMode(mode), bundle, trust)
 		if json.NewEncoder(out).Encode(result) != nil {
 			return 2
 		}

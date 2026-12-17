@@ -148,14 +148,11 @@ func recoverRun(ctx context.Context, o genesis.RecoveryOptions, evidence, guard,
 	if o.RotateKey, err = genesis.CredentialFile(rotationKey); err != nil {
 		return refuse()
 	}
-	input, err := os.Open(evidence)
+	input, _, err := genesis.OpenEvidence(evidence)
 	if err != nil {
 		return refuse()
 	}
 	defer input.Close()
-	if s, err := input.Stat(); err != nil || !s.Mode().IsRegular() || s.Size() > genesis.MaxCampaignEvidence {
-		return refuse()
-	}
 	o.Evidence = input
 	r := genesis.RecoverCampaign(ctx, o)
 	if json.NewEncoder(out).Encode(r) != nil {

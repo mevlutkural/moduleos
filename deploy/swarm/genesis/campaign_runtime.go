@@ -299,12 +299,12 @@ func (b *campaignRuntime) prepare(ctx context.Context, emit func(CampaignEvent) 
 	for p := 0; p < 4; p++ {
 		if p > 0 {
 			slug := fmt.Sprintf("%s-p%d", i.Guard.RunID, p)
-			if err = b.live.intent(slug); err != nil {
-				return err
-			}
 			r, err := b.http.call(ctx, "GET", "/api/v1/projects/"+slug, nil, "", true)
 			if err != nil || r.code != 404 {
 				return liveInvalid("scope")
+			}
+			if err = b.live.intent(slug); err != nil {
+				return err
 			}
 			data, _ := json.Marshal(struct {
 				Name string `json:"name"`
@@ -322,6 +322,9 @@ func (b *campaignRuntime) prepare(ctx context.Context, emit func(CampaignEvent) 
 			}
 			b.live.projectID, b.live.projectSlug = project.ID, slug
 			b.live.projects[slug] = project.ID
+			if err = b.live.created(slug, project.ID); err != nil {
+				return err
+			}
 			b.live.uncertain = priorUncertain
 		}
 		for n := 0; n < 3; n++ {

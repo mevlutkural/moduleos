@@ -189,6 +189,10 @@ func TestLabGuardPrivateFilesAndInterruptedJournal(t *testing.T) {
 		t.Fatal("concurrent journal writer")
 	}
 	req := LabRequest{Schema: LabVersion, RunID: g.RunID, Session: strings.Repeat("c", 32), Sequence: 1, Action: LabIdentity}
+	// A stopped writer can leave its staging file behind.
+	if os.WriteFile(filepath.Join(g.StateDir, "lease.next"), []byte("{"), 0600) != nil {
+		t.Fatal("fixture")
+	}
 	if j.begin(req, testDigest("request")) != "ok" {
 		t.Fatal("first journal commit failed")
 	}

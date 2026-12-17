@@ -151,3 +151,133 @@ func TestNativeServiceUpdatesUseCASAndNeverDropUnrelatedMounts(t *testing.T) {
 		})
 	}
 }
+
+// A reversed fault is settled only once the running task uses the original
+// mounts again. Only then are the aborted copy and secret removed.
+func TestRecoverySettlesAbortedRestoreAndRotation(t *testing.T) {
+	for _, mode := range []string{"restore", "still_mounted", "volume_reuse", "volume_owner", "running_user", "rotation", "old_secret", "secret_owner"} {
+		t.Run(mode, func(t *testing.T) {
+			g, key, _ := nativeTestGuard(t)
+			h, engine := newLabEngineFixture(t, g)
+			h.nativeHost = func() bool { return true }
+			h.recovery = true
+			if mode == "volume_reuse" {
+				engine.mode = mode
+			}
+			g.NativeHost.DataVolume = hashLab([]byte("fixture-data|2026-11-30T00:00:00Z|" + engine.volumeRoot))
+			secret := &swarm.SecretReference{SecretID: strings.Repeat("s", 25), SecretName: "original", File: &swarm.SecretReferenceFileTarget{Name: "moduleos_api_key"}}
+			engine.controlSpec = &swarm.ServiceSpec{Annotations: swarm.Annotations{Name: "moduleos-system_moduleosd"}, TaskTemplate: swarm.TaskSpec{ContainerSpec: &swarm.ContainerSpec{Image: g.CandidateReference, Secrets: []*swarm.SecretReference{secret}}}}
+			copyName, secretName := g.RunID+"-restore", g.RunID+"-api-key"
+			if mode == "still_mounted" {
+				engine.volumeName = copyName
+			}
+			volume, container, created := true, true, true
+			engine.extra = func(w http.ResponseWriter, r *http.Request, p string) bool {
+				owner := testDigest("lease")
+				if mode == "volume_owner" || mode == "secret_owner" {
+					owner = "" // same name and run, but not created by this fault
+				}
+				missing := func() bool {
+					w.WriteHeader(404)
+					io.WriteString(w, `{"message":"missing"}`)
+					return true
+				}
+				switch {
+				case p == "/volumes/"+copyName && r.Method == "DELETE":
+					if container {
+						t.Error("volume removed while a container refers to it")
+					}
+					volume = false
+					w.WriteHeader(204)
+				case p == "/volumes/"+copyName:
+					if !volume {
+						return missing()
+					}
+					json.NewEncoder(w).Encode(map[string]any{"Name": copyName, "Driver": "local", "Labels": map[string]string{"io.moduleos.genesis.run": g.RunID, "io.moduleos.genesis.lease": owner}})
+				case p == "/containers/json" && strings.Contains(r.URL.Query().Get("filters"), copyName):
+					state := "exited"
+					if mode == "running_user" {
+						state = "running"
+					}
+					json.NewEncoder(w).Encode([]any{map[string]any{"Id": strings.Repeat("d", 64), "State": state, "Labels": map[string]string{"com.docker.swarm.service.id": g.ControlServiceID}}})
+				case p == "/containers/"+strings.Repeat("d", 64) && r.Method == "DELETE":
+					container = false
+					w.WriteHeader(204)
+				case p == "/tasks/control-task":
+					ref := *secret
+					if mode == "old_secret" {
+						ref.SecretName = secretName
+					}
+					json.NewEncoder(w).Encode(swarm.Task{ID: "control-task", ServiceID: g.ControlServiceID, Spec: swarm.TaskSpec{ContainerSpec: &swarm.ContainerSpec{Secrets: []*swarm.SecretReference{&ref}}}})
+				case strings.HasPrefix(p, "/secrets/") && r.Method == "DELETE":
+					created = false
+					w.WriteHeader(204)
+				case p == "/secrets/"+secretName:
+					if !created {
+						return missing()
+					}
+					json.NewEncoder(w).Encode(map[string]any{"ID": strings.Repeat("r", 25), "Spec": map[string]any{"Name": secretName, "Labels": map[string]string{"io.moduleos.genesis.run": g.RunID, "io.moduleos.genesis.lease": owner}}})
+				default:
+					return false
+				}
+				return true
+			}
+			scenario := Restore
+			if mode == "rotation" || mode == "old_secret" || mode == "secret_owner" {
+				scenario = Rotation
+			}
+			n := &nativeFaultHost{h: h, key: key}
+			s := &nativeState{Run: g.RunID, Scope: nativeScope(g), Scenario: scenario, Lease: testDigest("lease"), OriginalBoot: testDigest("boot"), Stage: "restored", EffectStarted: true, OriginalVolume: "fixture-data", VolumeName: copyName}
+			s.Before = *engine.controlSpec
+			if scenario == Rotation {
+				s.VolumeName = ""
+			}
+			e := n.settle(context.Background(), s)
+			if mode == "restore" || mode == "rotation" {
+				if e != nil || mode == "restore" && volume || mode == "rotation" && created {
+					t.Fatal("aborted fault left a resource", e)
+				}
+				if e = n.settle(context.Background(), s); e != nil {
+					t.Fatal("settling is not repeatable", e)
+				}
+				return
+			}
+			if e == nil || !volume || !created || !container {
+				t.Fatal("removed before it was proven unused", e)
+			}
+		})
+	}
+}
+
+func TestNativeWatchdogRepeatsFailedReversal(t *testing.T) {
+	g, key, _ := nativeTestGuard(t)
+	h, _ := newLabEngineFixture(t, g)
+	var mu sync.Mutex
+	attempts := 0
+	// The host check refuses twice, as an Engine does while it restarts.
+	h.nativeHost = func() bool { attempts++; return attempts > 2 }
+	n := &nativeFaultHost{h: h, key: key, mu: &mu, timers: map[ScenarioID]*time.Timer{}}
+	s := &nativeState{Run: g.RunID, Scope: nativeScope(g), Scenario: DiskPressure, Lease: testDigest("lease"), OriginalBoot: testDigest("boot"), Stage: "prepared"}
+	s.Allowed = []string{specHash(s.Before)}
+	if e := n.persist(s); e != nil {
+		t.Fatal(e)
+	}
+	mu.Lock()
+	n.watch(DiskPressure, 0, time.Millisecond)
+	mu.Unlock()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		mu.Lock()
+		v, e := n.state(DiskPressure)
+		count := attempts
+		mu.Unlock()
+		if e == nil && v.Stage == "restored" {
+			if count != 3 {
+				t.Fatal("unexpected attempts", count)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("watchdog stopped after a failed reversal", count)
+		}
+	}
+}

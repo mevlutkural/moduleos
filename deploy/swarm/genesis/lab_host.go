@@ -101,7 +101,7 @@ func NewLabAgent(g LabGuard, key Credential) (*LabAgent, error) {
 		unlock()
 		return nil, proofError()
 	}
-	h := &labHost{g: g, cli: cli, services: map[string]string{}, collector: collector}
+	h := &labHost{g: g, cli: cli, services: map[string]string{}, collector: collector, recovery: journal.recovering()}
 	a := &LabAgent{guard: g, key: key, backend: h, journal: journal, unlock: unlock}
 	if g.Faults != nil {
 		signer, e := loadSigningKey(g.Faults.AgentSigningKeyFile, g.Faults.AgentPublic)
@@ -112,6 +112,9 @@ func NewLabAgent(g LabGuard, key Credential) (*LabAgent, error) {
 			return nil, errors.New("lab_fault_signer_invalid")
 		}
 		h.native = &nativeFaultHost{h: h, key: signer, mu: &a.mu, timers: map[ScenarioID]*time.Timer{}}
+		// An expired timer fires at once and may register its own repetition.
+		a.mu.Lock()
+		defer a.mu.Unlock()
 		for _, req := range requirements {
 			if nativeScenario(req.id) {
 				if state, e := h.native.state(req.id); e == nil && state.Arm != nil && state.Stage != "committed" {
@@ -243,10 +246,12 @@ func (h *labHost) identity(ctx context.Context) (LabObservation, string) {
 }
 
 func (h *labHost) perform(ctx context.Context, r LabRequest) (LabObservation, string) {
+	// The journal already fenced the previous writer. Fence faults with it, also
+	// when the checks below refuse this request.
+	h.recovery = h.recovery || r.Action == LabRecover
 	if h.g.NativeHost != nil && !h.dedicatedHost() {
 		return LabObservation{}, "guard_invalid"
 	}
-	h.recovery = h.recovery || r.Action == LabRecover
 	o, reason := h.identity(ctx)
 	if reason != "ok" {
 		return o, reason
@@ -300,6 +305,9 @@ func prepareLabMarker(g LabGuard, chown func(string, int, int) error) (string, s
 		if os.IsExist(err) {
 			return "", "marker_exists"
 		}
+		return "", "internal"
+	}
+	if saveMarkerLedger(g, "created") != nil {
 		return "", "internal"
 	}
 	path := filepath.Join(root, "marker")

@@ -184,6 +184,9 @@ func openLabJournal(g LabGuard) (*diskLabJournal, error) {
 }
 func (j *diskLabJournal) persist() error {
 	data, _ := json.Marshal(j.state)
+	if discardStaged(filepath.Join(j.dir, "lease.next")) != nil {
+		return errors.New("lab_journal_invalid")
+	}
 	f, err := os.OpenFile(filepath.Join(j.dir, "lease.next"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return errors.New("lab_journal_invalid")
@@ -256,6 +259,7 @@ func (j *diskLabJournal) finish(_ labEnvelope) error {
 	}
 	return nil
 }
+func (j *diskLabJournal) recovering() bool { return j.state.Recovery }
 func (j *diskLabJournal) close() error {
 	if j.lock == nil {
 		return nil

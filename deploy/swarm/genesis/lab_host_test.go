@@ -37,6 +37,7 @@ type labEngineFixture struct {
 	volumeOwner        string
 	controlSpec        *swarm.ServiceSpec
 	controlInspects    int
+	extra              func(http.ResponseWriter, *http.Request, string) bool
 }
 
 const labNode = "nnnnnnnnnnnnnnnnnnnnnnnnn"
@@ -56,6 +57,9 @@ func (f *labEngineFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := regexp.MustCompile(`^/v[0-9.]+`).ReplaceAllString(r.URL.Path, "")
 	if !strings.HasPrefix(r.URL.Path, "/v1.48/") {
 		w.WriteHeader(500)
+		return
+	}
+	if f.extra != nil && f.extra(w, r, p) {
 		return
 	}
 	missing := func() { w.WriteHeader(404); io.WriteString(w, `{"message":"fixture missing"}`) }

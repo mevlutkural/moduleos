@@ -37,14 +37,17 @@ type RecoveryResult struct {
 
 type recoveryApp struct{ ids map[string]bool }
 
-// recoveryLedger is the ownership a run recorded durably. The controller writes
-// and syncs an intent only after the name returned 404, and before creating it.
+// recoveryLedger is the ownership a run recorded durably. An intent names what
+// the run was about to create. Only the identity from a create response proves
+// that an existing resource is the run's own.
 type recoveryLedger struct {
 	apps     map[string]*recoveryApp
-	projects []string
+	projects []recoveryOwnedProject
 	leases   map[ScenarioID]string
 	cleaned  bool
 }
+
+type recoveryOwnedProject struct{ slug, id string }
 
 // readRecoveryLedger accepts the durable prefix of an interrupted transcript.
 // A torn last line is expected after a crash; anything else out of sequence is
@@ -55,7 +58,7 @@ func readRecoveryLedger(input io.Reader, g LabGuard) (*recoveryLedger, error) {
 		return nil, refused
 	}
 	l := &recoveryLedger{apps: map[string]*recoveryApp{}, leases: map[ScenarioID]string{}}
-	project := map[string]bool{}
+	project := map[string]int{}
 	remember := func(name, id string) {
 		if a := l.apps[name]; a != nil && uuidText.MatchString(id) {
 			a.ids[id] = true
@@ -78,29 +81,26 @@ func readRecoveryLedger(input io.Reader, g LabGuard) (*recoveryLedger, error) {
 		}
 		if v := e.Live; v != nil && v.Kind == "intent" {
 			if recoveryProject(g.RunID, v.Application) {
-				if !project[v.Application] {
-					project[v.Application] = true
-					l.projects = append(l.projects, v.Application)
+				if _, known := project[v.Application]; !known {
+					project[v.Application] = len(l.projects)
+					l.projects = append(l.projects, recoveryOwnedProject{slug: v.Application})
 				}
 			} else {
 				// A repeated intent follows a verified 404: a new incarnation.
 				l.apps[v.Application] = &recoveryApp{ids: map[string]bool{}}
 			}
 		}
-		if p := e.API; p != nil && p.App != nil {
-			remember(p.Name, p.App.ID)
-		}
-		receipts := []*LabReceipt{e.Lab}
-		if e.State != nil {
-			receipts = append(receipts, e.State.Runtime)
-		}
-		if e.Live != nil {
-			receipts = append(receipts, e.Live.Lab)
-		}
-		for _, r := range receipts {
-			if r != nil && r.Target != nil {
-				remember(r.Target.Name, r.Target.ID)
+		if v := e.Live; v != nil && v.Kind == "created" {
+			if i, known := project[v.Application]; known {
+				l.projects[i].id = v.AppID
+			} else {
+				remember(v.Application, v.AppID)
 			}
+		}
+		// The replay case creates its application outside the live cases. A read
+		// is not a proof: it also answers for an application of someone else.
+		if p := e.API; p != nil && p.Action == "create" && p.HTTP == 201 && p.App != nil {
+			remember(p.Name, p.App.ID)
 		}
 		natives := []*NativeReceipt{e.Native}
 		if e.Fault != nil {
@@ -222,7 +222,7 @@ func recoverOwned(ctx context.Context, o RecoveryOptions, ledger *recoveryLedger
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	markerID := "00000000-0000-0000-0000-000000000000"
+	markerID, markerGone := "00000000-0000-0000-0000-000000000000", true
 	for _, name := range names {
 		if name == o.Guard.RunID+"-marker" {
 			for id := range ledger.apps[name].ids {
@@ -233,18 +233,22 @@ func recoverOwned(ctx context.Context, o RecoveryOptions, ledger *recoveryLedger
 			r.Applications++
 		} else {
 			unresolved(name)
+			markerGone = markerGone && name != o.Guard.RunID+"-marker"
 		}
 	}
 	// The agent's own ledger proves ownership of the marker directory, also
-	// when the controller died before its application existed.
-	if v, e := lab.Do(ctx, LabRequest{Action: LabMarkerCleanup, Application: o.Guard.RunID + "-marker", AppID: markerID, Generation: 1, Replicas: 1, Image: "a"}); e != nil || !v.Observation.Absent {
+	// when the controller died before its application existed. An application
+	// that may still exist keeps its directory, even with no task running yet.
+	if !markerGone {
+		unresolved("marker_directory")
+	} else if v, e := lab.Do(ctx, LabRequest{Action: LabMarkerCleanup, Application: o.Guard.RunID + "-marker", AppID: markerID, Generation: 1, Replicas: 1, Image: "a"}); e != nil || !v.Observation.Absent {
 		unresolved("marker_directory")
 	}
-	for _, slug := range ledger.projects {
-		if recoverProject(ctx, c, slug) {
+	for _, p := range ledger.projects {
+		if recoverProject(ctx, c, p) {
 			r.Projects++
 		} else {
-			unresolved(slug)
+			unresolved(p.slug)
 		}
 	}
 	if len(r.Unresolved) == 0 {
@@ -328,7 +332,7 @@ func recoverApp(ctx context.Context, c *liveCases, name string, owned *recoveryA
 		return true
 	}
 	a, _, e := c.http.app(ctx, name)
-	if e != nil || a.Name != name || !uuidText.MatchString(a.ID) || len(owned.ids) != 0 && !owned.ids[a.ID] {
+	if e != nil || a.Name != name || !uuidText.MatchString(a.ID) || !owned.ids[a.ID] {
 		return false
 	}
 	return c.delete(ctx, a) == nil
@@ -352,8 +356,8 @@ func recoveryAbsent(ctx context.Context, c *liveCases, name, id string) bool {
 	}) == nil
 }
 
-func recoverProject(ctx context.Context, c *liveCases, slug string) bool {
-	path := "/api/v1/projects/" + slug
+func recoverProject(ctx context.Context, c *liveCases, owned recoveryOwnedProject) bool {
+	path := "/api/v1/projects/" + owned.slug
 	v, e := c.http.call(ctx, "GET", path, nil, "", true)
 	if e != nil {
 		return false
@@ -362,9 +366,10 @@ func recoverProject(ctx context.Context, c *liveCases, slug string) bool {
 		return true
 	}
 	var p struct {
+		ID   string `json:"id"`
 		Slug string `json:"slug"`
 	}
-	if v.code != 200 || selected(v.body, &p) != nil || p.Slug != slug {
+	if v.code != 200 || selected(v.body, &p) != nil || p.Slug != owned.slug || !uuidText.MatchString(owned.id) || p.ID != owned.id {
 		return false
 	}
 	if v, e = c.http.call(ctx, "DELETE", path, nil, "", true); e != nil || v.code != 202 {

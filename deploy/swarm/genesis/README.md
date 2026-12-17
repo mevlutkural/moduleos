@@ -85,9 +85,15 @@ witness after every controller exit, including SIGKILL, and `OnFailure=` starts
 That unit runs `controller --mode recover --recover-evidence TRANSCRIPT` with the
 same guard, key and origin flags as the run. It reads the durable part of the
 interrupted transcript, takes the agent's lease over so the old controller can
-no longer act, checks or finishes the reversal, and removes only resources which
-that transcript records as created by the run. It can be repeated. `recovered` or
-`already_clean` exit 0; `incomplete` lists what is left under `unresolved`.
+no longer act or start a fault, and checks or finishes the reversal. It then waits
+until the running control-plane task uses its original mounts, and removes the
+volume copy or Secret of an aborted fault.
+
+It deletes an application or project only if its UUID matches a create response in
+that transcript. A name with an intent but no recorded response stays under
+`unresolved`, for example when the controller died between the request and the
+answer. Check such a resource yourself before you delete it. Recovery can be
+repeated. `recovered` or `already_clean` exit 0; `incomplete` lists what is left.
 Recovery cleans the target. It never completes or qualifies a run: start again
 with a fresh guard and run ID.
 

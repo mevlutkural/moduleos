@@ -201,8 +201,14 @@ func TestNativePrivateLedgerAtomicUnknownStateAndStreamingHash(t *testing.T) {
 	if os.WriteFile(n.path(SocketLoss)+".next", []byte("uncertain"), 0600) != nil {
 		t.Fatal("fixture")
 	}
-	if n.persist(s) == nil {
-		t.Fatal("uncertain write overwritten")
+	// A stopped writer never renamed these bytes, so they are not state. They
+	// must neither be read nor block the reversal that follows.
+	s.Stage = "restored"
+	if e := n.persist(s); e != nil {
+		t.Fatal("abandoned staging file blocks the journal", e)
+	}
+	if v, e := n.state(SocketLoss); e != nil || v.Stage != "restored" {
+		t.Fatal("journal not replaced", e)
 	}
 	d := t.TempDir()
 	if os.WriteFile(filepath.Join(d, "db"), bytes.Repeat([]byte("data"), 1<<16), 0600) != nil {

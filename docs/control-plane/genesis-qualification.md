@@ -22,8 +22,21 @@ Both architectures ran the same source revision, built once and used by digest.
 
 The harness in [`deploy/swarm/genesis`](../../deploy/swarm/genesis/README.md) and
 the two relay files it uses from `deploy/swarm/operations` come from that
-archive. Only tests were changed afterwards: three long single-threaded tests are
-skipped under the race detector. The code that ran is unchanged.
+archive. The code in this repository is newer: code review after the runs found
+defects in the harness, and they were fixed. The product was not changed.
+
+- Most fixes concern what happens after an interrupted run: recovery deletes only
+  resources with a recorded create response, refuses new faults from an old
+  controller, and removes what an aborted fault left behind.
+- Some fixes also change steps of a normal run. The run records the UUID of every
+  resource it creates, and a project intent only after checking that the name is
+  free. The restore copy and the rotated Secret carry the lease of their fault.
+  The next start time comes from the exact event that ended a scenario. The lease
+  timer repeats a failed reversal.
+
+Neither passing run was interrupted or needed recovery. The fixed verifier was run
+again on the stored evidence of both and gave byte-identical results. No one-hour
+run has been made with the fixed harness.
 
 ## Attempts
 

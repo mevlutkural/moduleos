@@ -26,6 +26,7 @@ type labBackend interface {
 type labJournal interface {
 	begin(LabRequest, string) string
 	finish(labEnvelope) error
+	recovering() bool
 	close() error
 }
 

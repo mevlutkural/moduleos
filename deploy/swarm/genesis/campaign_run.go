@@ -20,7 +20,6 @@ type campaignSink struct {
 	w              io.Writer
 	run, previous  string
 	sequence       uint64
-	lastElapsed    int64
 	bytes          int
 	start          time.Time
 	clock          campaignClock
@@ -34,11 +33,18 @@ type campaignSink struct {
 }
 
 func (s *campaignSink) emit(e CampaignEvent) error {
+	_, err := s.emitAt(e)
+	return err
+}
+
+// emitAt also returns the elapsed time recorded for this exact event. Another
+// lane may append an event before the caller could read it back.
+func (s *campaignSink) emitAt(e CampaignEvent) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.failed || s.sequence >= 500000 || !validCampaignEvent(e, s.run) {
 		s.failed = true
-		return errors.New("campaign_evidence_invalid")
+		return 0, errors.New("campaign_evidence_invalid")
 	}
 	s.sequence++
 	e.Schema, e.RunID, e.Sequence, e.Previous = CampaignVersion, s.run, s.sequence, s.previous
@@ -54,34 +60,33 @@ func (s *campaignSink) emit(e CampaignEvent) error {
 	if e.Type == "fault" {
 		if s.active == nil || s.active.Scenario != e.Scenario {
 			s.failed = true
-			return errors.New("campaign_fault_invalid")
+			return 0, errors.New("campaign_fault_invalid")
 		}
 		a := *s.active
 		a.Fault = true
 		if !s.faults.advance(a, e.Fault.Phase, time.Duration(e.ElapsedNS)) {
 			s.failed = true
-			return errors.New("campaign_fault_invalid")
+			return 0, errors.New("campaign_fault_invalid")
 		}
 	}
 	data, err := json.Marshal(e)
 	if err != nil || s.bytes+len(data)+1 > MaxCampaignEvidence {
 		s.failed = true
-		return errors.New("campaign_evidence_failed")
+		return 0, errors.New("campaign_evidence_failed")
 	}
 	line := append(data, '\n')
 	n, err := s.w.Write(line)
 	s.bytes += n
 	if err != nil || n != len(line) {
 		s.failed = true
-		return errors.New("campaign_evidence_failed")
+		return 0, errors.New("campaign_evidence_failed")
 	}
 	s.previous = hashLab(data)
-	s.lastElapsed = e.ElapsedNS
 	addChunk(&s.chunk, line)
 	if s.observe != nil {
 		s.observe(e)
 	}
-	return nil
+	return e.ElapsedNS, nil
 }
 func validCampaignEvent(e CampaignEvent, run string) bool {
 	if e.Reason != "" && e.Type != "failed" {
@@ -256,6 +261,9 @@ func validCampaignEvent(e CampaignEvent, run string) bool {
 		r := e.Live
 		if r.Kind == "intent" {
 			return r.Stage == "fixture_intent" && len(r.Application) <= 63 && len(r.Application) > len(run)+1 && controllerOwnedName(r.Application, run)
+		}
+		if r.Kind == "created" {
+			return r.Stage == "fixture_created" && r.Lab == nil && uuidText.MatchString(r.AppID) && len(r.Application) <= 63 && len(r.Application) > len(run)+1 && controllerOwnedName(r.Application, run)
 		}
 		return r.Kind == "assertion" && verdictValidLive(r.Verdict) && liveReason(r.Reason) && (r.AppID == "" || uuidText.MatchString(r.AppID)) && (r.DeploymentID == "" || uuidText.MatchString(r.DeploymentID)) && (r.Lab == nil || (r.Lab.RunID == run && validLabObservation(r.Lab.Observation) && labReason(r.Lab.Reason)))
 	case "check":
@@ -540,9 +548,7 @@ func runCampaignWorkers(parent context.Context, o ControllerOptions, b campaignB
 						}
 					}
 					r.CompletedScenarios = append(r.CompletedScenarios, c.job.action.Scenario)
-					finishedAt := int64(0)
 					if fast {
-						// Use the actual durable event timestamp for the next reservation.
 						if c.finished > c.job.at+c.job.budget || clock.now().Sub(start) > c.job.at+c.job.budget {
 							bad = true
 							r.End = "assertion_failed"
@@ -551,11 +557,13 @@ func runCampaignWorkers(parent context.Context, o ControllerOptions, b campaignB
 							return
 						}
 					}
-					_ = emit(CampaignEvent{Type: "scenario_finished", Scenario: c.job.action.Scenario, ScheduledNS: int64(c.job.at), OriginalNS: original[c.job.action.Scenario]})
+					finishedAt, finishErr := sink.emitAt(CampaignEvent{Type: "scenario_finished", Scenario: c.job.action.Scenario, ScheduledNS: int64(c.job.at), OriginalNS: original[c.job.action.Scenario]})
+					if finishErr != nil {
+						finishedAt = int64(clock.now().Sub(start))
+						cancel()
+					}
 					if fast {
-						sink.mu.Lock()
-						finishedAt = sink.lastElapsed
-						sink.mu.Unlock()
+						// The offline reader derives the next reservation from this event.
 						if next := len(r.CompletedScenarios); next < len(slots) {
 							a := slots[next].action
 							a.AtNS = int64(fastNext(finishedAt))

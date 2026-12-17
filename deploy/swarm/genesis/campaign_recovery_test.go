@@ -94,8 +94,8 @@ func TestRecoveryRefusesForeignIncarnationAndOpenFault(t *testing.T) {
 	a.ID = "70000000-0000-4000-8000-000000000001"
 	m.apps[marker] = a
 	m.mu.Unlock()
-	if r := runRecovery(t, o, evidence, nil); r.End != "incomplete" || m.apps[marker].ID != a.ID {
-		t.Fatal("foreign incarnation removed", r)
+	if r := runRecovery(t, o, evidence, nil); r.End != "incomplete" || m.apps[marker].ID != a.ID || !m.markerPrepared {
+		t.Fatal("foreign incarnation or its directory removed", r)
 	}
 
 	o, m, evidence, _ = recoveryFixture(t)
@@ -205,5 +205,140 @@ func TestRecoveryAgentAcceptsResourcesThatNeverExisted(t *testing.T) {
 	}
 	if _, reason := h.cleanupMarker(ctx, marker, LabObservation{}); reason == "ok" {
 		t.Fatal("directory without a ledger was accepted")
+	}
+}
+
+func TestRecoveryRequiresTheCreatedIdentity(t *testing.T) {
+	o, m, _, _ := recoveryFixture(t)
+	// The intent is durable, but the run died before any create response.
+	var transcript bytes.Buffer
+	sink := &campaignSink{w: &transcript, run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
+	name, slug := o.Guard.RunID+"-replay", o.Guard.RunID+"-p1"
+	for i, target := range []string{name, slug} {
+		if err := sink.emit(CampaignEvent{Type: "live", Live: &LiveEvent{Schema: LiveVersion, RunID: o.Guard.RunID, Sequence: uint64(i + 1), Kind: "intent", Stage: "fixture_intent", Application: target}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reading an application of someone else is an observation, not ownership.
+	read := &APIProof{Schema: semanticVersion, Action: "read", Name: name, Method: "GET", Auth: "primary", Request: hashLab(nil), ETag: TagProof{fixtureUUID, 1}, HTTP: 200, HistoryCount: -1, App: &AppProof{ID: fixtureUUID, Project: fixtureUUID, Name: name, Generation: 1, Replicas: 1, Image: testDigest("image"), State: "pending", RunState: "running"}}
+	if err := sink.emit(CampaignEvent{Type: "api", API: read}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := readRecoveryLedger(bytes.NewReader(transcript.Bytes()), o.Guard)
+	if err != nil || l.apps[name] == nil || len(l.apps[name].ids) != 0 || len(l.projects) != 1 || l.projects[0].id != "" {
+		t.Fatal("intent became an identity", err)
+	}
+	m.mu.Lock()
+	m.apps[name] = replayApp{ID: fixtureUUID, ProjectID: fixtureUUID, Name: name, DesiredGeneration: 1}
+	before, project := len(m.apps), m.projects[slug]
+	m.mu.Unlock()
+	if r := runRecovery(t, o, transcript.Bytes(), nil); r.End != "incomplete" || r.Applications != 0 || r.Projects != 0 || len(m.apps) != before || m.projects[slug] != project {
+		t.Fatalf("unproven resources removed: %+v", r)
+	}
+
+	// A project that replaced the run's project keeps its slug, not its UUID.
+	o, m, evidence, _ := recoveryFixture(t)
+	m.mu.Lock()
+	m.projects[slug] = "70000000-0000-4000-8000-000000000001"
+	m.mu.Unlock()
+	r := runRecovery(t, o, evidence, nil)
+	if r.End != "incomplete" || len(r.Unresolved) != 1 || r.Unresolved[0] != slug || m.projects[slug] == "" {
+		t.Fatalf("foreign project removed: %+v", r)
+	}
+}
+
+func TestRecoveryFencesFaultsAcrossRestart(t *testing.T) {
+	g, key, _ := nativeTestGuard(t)
+	h, engine := newLabEngineFixture(t, g)
+	h.nativeHost = func() bool { return true }
+	h.native = &nativeFaultHost{h: h, key: key}
+	s := &nativeState{Run: g.RunID, Scope: nativeScope(g), Scenario: DiskPressure, Lease: testDigest("lease"), OriginalBoot: testDigest("boot"), Stage: "prepared"}
+	s.Allowed = []string{specHash(s.Before)}
+	if err := h.native.persist(s); err != nil {
+		t.Fatal(err)
+	}
+	request := func(op NativeOperation) NativeReceipt {
+		r := NativeRequest{Schema: NativeVersion, Run: g.RunID, Operation: op, Scenario: DiskPressure, Nonce: strings.Repeat("a", 32), Lease: s.Lease}
+		switch op {
+		case NativePrepare:
+			r.Lease = ""
+		case NativePreflight, NativeFinalize:
+			r.Lease, r.Scenario = "", ""
+		case NativeConfigure, NativeInject:
+			r.Arm = &WitnessArm{}
+		}
+		if !r.valid(g.RunID) {
+			t.Fatal("invalid request fixture", op)
+		}
+		return h.native.execute(context.Background(), r)
+	}
+	// The takeover holds even when the control plane does not answer it.
+	engine.mode = "engine"
+	if _, reason := h.perform(context.Background(), LabRequest{Action: LabRecover}); reason != "engine_mismatch" {
+		t.Fatal(reason)
+	}
+	for _, op := range []NativeOperation{NativePrepare, NativeConfigure, NativeInject, NativeResume, NativeCommit} {
+		if r := request(op); r.Stage != "refused" || r.Reason != "scope_invalid" {
+			t.Fatal("fault continued after takeover", op, r.Stage, r.Reason)
+		}
+	}
+	if v, err := h.native.state(DiskPressure); err != nil || v.Stage != "prepared" || v.Arm != nil || engine.mutations != 0 {
+		t.Fatal("refused request changed the fault journal", err)
+	}
+	if r := request(NativeReverse); r.Stage != "restored" {
+		t.Fatal("recovery cannot reverse", r.Stage, r.Reason)
+	}
+}
+
+func TestRecoveryRemovesHalfPreparedMarker(t *testing.T) {
+	for _, state := range []string{"run_only", "unowned", "staged", "removed_marker", "foreign_file", "unseeded_file", "intent_only"} {
+		t.Run(state, func(t *testing.T) {
+			g := testLabGuard(t)
+			h, engine := newLabEngineFixture(t, g)
+			engine.mode = "absent"
+			run := filepath.Join(g.AppRoot, g.RunID)
+			fail := func(string, int, int) error { return os.ErrPermission }
+			if state == "removed_marker" || state == "staged" {
+				fail = func(string, int, int) error { return nil }
+			}
+			if state == "intent_only" {
+				if saveMarkerLedger(g, "intent") != nil || os.Mkdir(run, 0711) != nil {
+					t.Fatal("fixture")
+				}
+			} else if _, reason := prepareLabMarker(g, fail); (reason == "ok") != (state == "removed_marker" || state == "staged") {
+				t.Fatal(reason)
+			}
+			switch state {
+			case "run_only", "removed_marker":
+				if err := os.Remove(filepath.Join(run, "marker")); err != nil {
+					t.Fatal(err)
+				}
+			case "staged":
+				if saveMarkerLedger(g, "prepared") != nil || os.WriteFile(filepath.Join(g.StateDir, "marker.next"), []byte("{"), 0600) != nil || saveMarkerLedger(g, "prepared") != nil {
+					t.Fatal("abandoned staging file blocks the marker ledger")
+				}
+			case "foreign_file", "unseeded_file":
+				name := map[string]string{"foreign_file": "data", "unseeded_file": "marker"}[state]
+				if err := os.WriteFile(filepath.Join(run, "marker", name), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			marker := LabRequest{Action: LabMarkerCleanup, Application: g.RunID + "-marker", AppID: fixtureUUID, Generation: 1, Replicas: 1, Image: "a"}
+			if _, reason := h.cleanupMarker(context.Background(), marker, LabObservation{}); reason == "ok" {
+				t.Fatal("campaign cleanup accepted an unfinished marker")
+			}
+			h.recovery = true
+			_, reason := h.cleanupMarker(context.Background(), marker, LabObservation{})
+			_, err := os.Lstat(run)
+			if state == "foreign_file" || state == "unseeded_file" || state == "intent_only" {
+				if reason == "ok" || err != nil {
+					t.Fatal("unproven resource removed", reason)
+				}
+				return
+			}
+			if reason != "ok" || !os.IsNotExist(err) {
+				t.Fatal("marker left behind", reason, err)
+			}
+		})
 	}
 }

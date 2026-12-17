@@ -46,8 +46,11 @@ func saveMarkerLedger(g LabGuard, state string) error {
 	data, _ := json.Marshal(markerLedger{g.RunID, hashLab([]byte(filepath.Join(g.AppRoot, g.RunID, "marker"))), state})
 	path := filepath.Join(g.StateDir, "marker.json")
 	flags := os.O_CREATE | os.O_EXCL | os.O_WRONLY
-	if state == "prepared" {
+	if state != "intent" {
 		path = filepath.Join(g.StateDir, "marker.next")
+		if err := discardStaged(path); err != nil {
+			return err
+		}
 	}
 	f, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
@@ -67,7 +70,7 @@ func saveMarkerLedger(g LabGuard, state string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if state == "prepared" {
+	if state != "intent" {
 		if err = os.Rename(path, filepath.Join(g.StateDir, "marker.json")); err != nil {
 			return err
 		}
@@ -102,7 +105,22 @@ func (h *labHost) cleanupMarker(ctx context.Context, r LabRequest, o LabObservat
 	data, err := privateLabRead(filepath.Join(h.g.StateDir, "marker.json"), 4096)
 	var ledger markerLedger
 	path := filepath.Join(h.g.AppRoot, h.g.RunID, "marker")
-	if err != nil || strict(data, &ledger) != nil || ledger.Run != h.g.RunID || ledger.State != "prepared" || ledger.Mount != hashLab([]byte(path)) || !labMarkerDirectory(path) {
+	if err != nil || strict(data, &ledger) != nil || ledger.Run != h.g.RunID || ledger.Mount != hashLab([]byte(path)) {
+		return o, "scope_invalid"
+	}
+	if h.recovery {
+		// The agent may have stopped between two directory operations. An
+		// intent alone does not prove that the agent created the directory.
+		if ledger.State != "created" && ledger.State != "prepared" || !labNoSymlinkDirectory(filepath.Dir(path), false) {
+			return o, "scope_invalid"
+		}
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return h.removeMarkerRun(ledger, o)
+		}
+		if !labMarkerDirectory(path) && !labNoSymlinkDirectory(path, false) {
+			return o, "scope_invalid"
+		}
+	} else if ledger.State != "prepared" || !labMarkerDirectory(path) {
 		return o, "scope_invalid"
 	}
 	root, err := os.OpenRoot(path)
@@ -123,6 +141,10 @@ func (h *labHost) cleanupMarker(ctx context.Context, r LabRequest, o LabObservat
 		return o, "scope_invalid"
 	}
 	if len(entries) == 1 {
+		// Nothing can be seeded before the directory is recorded as prepared.
+		if ledger.State != "prepared" {
+			return o, "scope_invalid"
+		}
 		info, err := root.Lstat("marker")
 		if entries[0].Name() != "marker" || err != nil || !info.Mode().IsRegular() {
 			return o, "scope_invalid"
@@ -140,6 +162,11 @@ func (h *labHost) cleanupMarker(ctx context.Context, r LabRequest, o LabObservat
 	if parent.Remove("marker") != nil {
 		return o, "internal"
 	}
+	return h.removeMarkerRun(ledger, o)
+}
+
+// removeMarkerRun removes the run directory once it is empty.
+func (h *labHost) removeMarkerRun(ledger markerLedger, o LabObservation) (LabObservation, string) {
 	appRoot, err := os.OpenRoot(h.g.AppRoot)
 	if err != nil {
 		return o, "internal"

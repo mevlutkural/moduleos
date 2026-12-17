@@ -181,6 +181,17 @@ func (c *liveCases) intent(name string) error {
 	return nil
 }
 
+// created records the identity from a verified create response. An intent alone
+// shows what the run was about to create, never that it did.
+func (c *liveCases) created(name, id string) error {
+	c.sequence++
+	row := LiveEvent{Schema: LiveVersion, RunID: c.o.Guard.RunID, Sequence: c.sequence, ElapsedNS: int64(time.Since(c.start)), Case: c.caseID, Kind: "created", Stage: "fixture_created", Application: name, AppID: id, Reason: "ok"}
+	if json.NewEncoder(c.output).Encode(row) != nil {
+		return liveInvalid("collector")
+	}
+	return nil
+}
+
 func verdictValidLive(v Verdict) bool { return v == Pass || v == Fail || v == Invalid }
 func liveReason(r string) bool {
 	switch r {
@@ -264,6 +275,9 @@ func (c *liveCases) bootstrap(ctx context.Context) error {
 		c.projects = map[string]string{}
 	}
 	c.projects[project] = p.ID
+	if err = c.created(project, p.ID); err != nil {
+		return err
+	}
 	return c.event("bootstrap", Pass, "ok", 201, replayApp{}, "", &identity)
 }
 
@@ -311,6 +325,9 @@ func (c *liveCases) create(ctx context.Context, name, image string, marker bool)
 		c.owned = map[string]replayApp{}
 	}
 	c.owned[name] = a
+	if err = c.created(name, a.ID); err != nil {
+		return a, "", err
+	}
 	if len(r.header.Values("ETag")) != 1 || r.header.Get("ETag") != tag {
 		return a, "", liveFail("api_identity")
 	}
