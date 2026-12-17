@@ -41,7 +41,7 @@ cleanup behavior; it does not
 claim Docker Engine, Swarm, or Traefik compatibility. Real runtime integration
 and black-box operations have separate suites; see the
 [qualified reference and architecture](../../docs/control-plane/architecture.md#what-is-actually-qualified).
-The evidence-producing 24-hour Genesis release gate remains separate.
+The evidence-producing [one-hour Genesis release gate](https://github.com/mevlutkural/moduleos/issues/65) remains separate.
 Database and Docker cleanup registration and reverse-order
 execution are verified by the bootstrap and daemon component suites; process
 exit alone is not treated as proof that an individual cleanup callback ran.
@@ -70,7 +70,7 @@ and fails if its final service/network snapshot differs from its baseline.
 
 This qualification proves the in-process control-plane integration boundary;
 it does not launch the public HTTP daemon, qualify Traefik or operator flows,
-make performance claims, or replace the separate evidence-producing 24-hour
+make performance claims, or replace the separate evidence-producing one-hour
 Genesis release qualification.
 
 ## Production container image

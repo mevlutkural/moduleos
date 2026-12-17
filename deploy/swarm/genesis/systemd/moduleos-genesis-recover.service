@@ -1,0 +1,16 @@
+[Unit]
+Description=Remove what an interrupted ModuleOS Genesis run left behind
+# Started by OnFailure= of the controller, or by the operator after a host
+# restart. It reports already_clean when the controller cleaned up itself.
+ConditionPathExists=/var/lib/moduleos-genesis-lab/private/run/evidence.jsonl
+
+[Service]
+Type=oneshot
+EnvironmentFile=/var/lib/moduleos-genesis-lab/private/controller.env
+ExecStartPre=/usr/bin/systemctl stop moduleos-genesis-witness.service
+ExecStart=/var/lib/moduleos-genesis-lab/private/controller --mode recover $GENESIS_RECOVER_ARGS --recover-evidence /var/lib/moduleos-genesis-lab/private/run/evidence.jsonl
+TimeoutStartSec=1800s
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=append:/var/lib/moduleos-genesis-lab/private/run/recovery.json
+StandardError=append:/var/lib/moduleos-genesis-lab/private/run/recovery-diagnostic.log

@@ -1,0 +1,15 @@
+[Unit]
+Description=ModuleOS Genesis witness on the amd64 target
+# Independent of docker.service, which a case stops. Never restarted: a
+# witness cannot resume a run.
+
+[Service]
+Type=exec
+ExecStart=/var/lib/moduleos-genesis-lab/private/witness --config /var/lib/moduleos-genesis-lab/private/witness.json --listen 127.0.0.1:19092
+Restart=no
+# SIGTERM makes the witness reverse an open fault, bounded at 90 seconds.
+TimeoutStopSec=120s
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal

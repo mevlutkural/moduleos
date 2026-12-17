@@ -485,6 +485,6 @@ Existing CI exercises same-image offline recovery and operational failure
 scenarios, but a CI scenario is not proof that every command in a new runbook
 has been executed on every host. Operators should rehearse these literal
 procedures on a **disposable dedicated Linux host** before production use.
-No 24-hour release qualification, universal capacity or uptime guarantee is
-asserted by this runbook. Genesis requires its separate evidence-producing
-24-hour release gate after Phase 9.
+No release qualification, 24-hour endurance, universal capacity or uptime
+guarantee is asserted by this runbook. Genesis requires its separate
+evidence-producing [one-hour release gate](https://github.com/mevlutkural/moduleos/issues/65).
