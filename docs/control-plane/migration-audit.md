@@ -8,6 +8,12 @@ This report is not release authorization. It records the final migration audit
 for [the control-plane migration](https://github.com/mevlutkural/moduleos/issues/1),
 not a claim that Genesis has been published or passed its 24-hour release gate.
 
+> **Note, 2026-12-16:** the release gate was changed after this audit. A
+> [one-hour qualification](https://github.com/mevlutkural/moduleos/issues/65) on
+> linux/arm64 and then linux/amd64 replaces the 24-hour campaign. The text below
+> is the historical record and still names the gate that applied at the audit.
+> No 24-hour run has passed.
+
 ## Scope and decision boundary
 
 The audit asks whether the public repository is self-contained and is the

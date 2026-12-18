@@ -129,5 +129,5 @@ Process fakes, in-process real Docker integration, container checks and
 black-box operational qualification prove different things; see
 [scripts](../../scripts/README.md). They do not establish throughput, universal
 hardware minimums, uptime guarantees, arbitrary Linux compatibility, release
-provenance or the separate mandatory evidence-producing **24-hour Genesis
-release gate after Phase 9**.
+provenance or the separate mandatory evidence-producing
+[**one-hour Genesis release gate**](https://github.com/mevlutkural/moduleos/issues/65).

@@ -56,7 +56,7 @@ new private directory; the runner writes `results.jsonl`. The allowlisted human
 and JSONL summaries are produced by `go run ./deploy/swarm/operations/cmd/summary`
 with that file as its argument. See [the operational suite](../deploy/swarm/operations/README.md)
 for guards, cases, time limits and diagnostics. Raw logs and working directories
-are not uploaded. This is not the Genesis 24-hour release qualification.
+are not uploaded. This is not the Genesis one-hour release qualification.
 
 The required Quality context now aggregates all runtime gates with `always()`
 and rejects failed, cancelled or skipped dependencies. This includes the native
@@ -83,4 +83,4 @@ The individual check names remain available for explicit protection:
 The two combined container checks qualify and scan the same image. None is
 path-filtered or intentionally skipped. The Quality aggregation enforces their
 success without changing repository settings. No registry publication,
-release signatures, SBOM generation or 24-hour qualification is performed here.
+release signatures, SBOM generation or one-hour qualification is performed here.

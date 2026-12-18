@@ -1,6 +1,7 @@
 # Short black-box operational qualification
 
-This is Phase 8C, not the post-Phase-9 Genesis 24-hour campaign. The ordinary
+This is Phase 8C, not the post-Phase-9
+[one-hour Genesis release qualification](https://github.com/mevlutkural/moduleos/issues/65). The ordinary
 Go suite exercises safe helpers; `-tags operations` additionally compiles the
 real production journey. Do not invoke that journey against a development host.
 

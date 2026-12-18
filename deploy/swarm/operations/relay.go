@@ -1,18 +1,22 @@
 package operations
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 )
 
-// Relay is a test-only local Unix bridge. It never listens on TCP or impersonates
-// Docker: available requests are forwarded byte-for-byte to the real socket.
+// NewRelay remains the test-only local Unix Docker bridge. NewLoopbackRelay is
+// separate observer HTTP-path tooling; it never opens a Docker Engine endpoint.
+// Both forward bytes unchanged and can close existing scoped connections.
 type Relay struct {
-	listener    *net.UnixListener
+	listener    net.Listener
 	target      string
+	network     string
 	mu          sync.Mutex
 	available   bool
 	closed      bool
@@ -29,15 +33,38 @@ func NewRelay(path, target string) (*Relay, error) {
 		listener.Close()
 		return nil, err
 	}
-	r := &Relay{listener: listener, target: target, available: true, connections: make(map[net.Conn]struct{})}
+	r := &Relay{listener: listener, target: target, network: "unix", available: true, connections: make(map[net.Conn]struct{})}
 	r.wg.Add(1)
 	go r.accept()
 	return r, nil
 }
+
+// Only an explicit literal loopback target is permitted; no DNS, proxy settings,
+// arbitrary network interface, Unix socket or host/guest network mutation.
+func NewLoopbackRelay(target string) (*Relay, error) {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, errors.New("observer_relay_target_invalid")
+	}
+	ip := net.ParseIP(host)
+	p, err := strconv.Atoi(port)
+	if ip == nil || !ip.IsLoopback() || err != nil || p < 1 || p > 65535 {
+		return nil, errors.New("observer_relay_target_invalid")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	r := &Relay{listener: listener, target: net.JoinHostPort(ip.String(), port), network: "tcp", available: true, connections: map[net.Conn]struct{}{}}
+	r.wg.Add(1)
+	go r.accept()
+	return r, nil
+}
+func (r *Relay) Address() string { return r.listener.Addr().String() }
 func (r *Relay) accept() {
 	defer r.wg.Done()
 	for {
-		client, err := r.listener.AcceptUnix()
+		client, err := r.listener.Accept()
 		if err != nil {
 			return
 		}
@@ -56,7 +83,7 @@ func (r *Relay) accept() {
 func (r *Relay) forward(client net.Conn) {
 	defer r.wg.Done()
 	defer func() { r.mu.Lock(); delete(r.connections, client); r.mu.Unlock(); client.Close() }()
-	upstream, err := net.DialTimeout("unix", r.target, 2*time.Second)
+	upstream, err := net.DialTimeout(r.network, r.target, 2*time.Second)
 	if err != nil {
 		return
 	}

@@ -1,0 +1,24 @@
+[Unit]
+Description=ModuleOS Genesis one-hour controller on the amd64 target
+# Started once by the operator and then independent of any login session.
+# There is deliberately no ordering against the witness: ExecStopPost waits
+# for it. Docker is not a dependency because a case restarts it.
+OnFailure=moduleos-genesis-recover.service
+ConditionPathExists=!/var/lib/moduleos-genesis-lab/private/run/evidence.jsonl
+
+[Service]
+Type=exec
+# Non-secret flags only. Credentials stay in private files named by the flags.
+EnvironmentFile=/var/lib/moduleos-genesis-lab/private/controller.env
+ExecStart=/var/lib/moduleos-genesis-lab/private/controller --mode one-hour $GENESIS_CONTROLLER_ARGS --output /var/lib/moduleos-genesis-lab/private/run/evidence.jsonl
+# Runs after every exit, also SIGKILL and OOM, so a fault is reversed at once
+# instead of at the end of its lease.
+ExecStopPost=/usr/bin/systemctl stop moduleos-genesis-witness.service
+Restart=no
+RuntimeMaxSec=15000
+# SIGTERM starts the controller's own bounded cleanup.
+TimeoutStopSec=420s
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=append:/var/lib/moduleos-genesis-lab/private/run/result.json
+StandardError=append:/var/lib/moduleos-genesis-lab/private/run/controller-diagnostic.log

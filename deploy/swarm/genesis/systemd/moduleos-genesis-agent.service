@@ -1,0 +1,15 @@
+[Unit]
+Description=ModuleOS Genesis qualification agent
+# No Requires= on docker.service: the agent restarts the Engine during a case.
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/var/lib/moduleos-genesis-lab/private/agent --disposable-lab --guard /var/lib/moduleos-genesis-lab/private/guard.json --key-file /var/lib/moduleos-genesis-lab/private/bridge.key --listen 127.0.0.1:19091
+Restart=always
+RestartSec=2s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -29,9 +29,9 @@ volume. Workload replica scaling does not imply a replicated control plane.
 Genesis does not include a dashboard, CLI, installer, source-build pipeline,
 registry service, multi-node placement, federation, HA control plane, user/RBAC
 management or automatic DNS/TLS. External Traefik, management TLS and host
-network restrictions are operator responsibilities. This describes implemented
-source, not a claim that Genesis has been released or passed its separate
-mandatory 24-hour release qualification.
+network restrictions are operator responsibilities. The v0.1.0 candidate passed
+its mandatory [one-hour qualification](docs/control-plane/genesis-qualification.md),
+but Genesis has not been released yet.
 
 - [Deploy on a dedicated Swarm manager](deploy/swarm/README.md)
 - [Operate: verify, rotate credentials, back up and recover](docs/control-plane/operations.md)
