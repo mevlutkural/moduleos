@@ -205,6 +205,7 @@ func verifyCampaignEvidenceWithPrefix(input io.Reader, g LabGuard, mode Controll
 		if e.API != nil {
 			cleanupObserved.api(e.API)
 		}
+		cleanupObserved.live(e.Live, g.RunID)
 		if e.Sample != nil && e.Sample.Resources != nil {
 			p := e.Sample.ResourceReceipt
 			if p == nil || p.Action != LabResources || !labSignature(p) || p.Observation.Resources == nil || p.Observation.Resources.Process != p.Observation.ControlProcess || p.Observation.Resources.Boot != p.Observation.Boot {
@@ -447,6 +448,10 @@ func verifyCampaignEvidenceWithPrefix(input io.Reader, g LabGuard, mode Controll
 		return
 	}
 	if err := m.evaluate(); err != nil {
+		r.Rule = err.Error()
+		return
+	}
+	if err := m.scalesObserved(); err != nil {
 		r.Rule = err.Error()
 		return
 	}

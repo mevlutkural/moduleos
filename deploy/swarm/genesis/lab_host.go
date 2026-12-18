@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,7 +74,7 @@ func NewLabAgent(g LabGuard, key Credential) (*LabAgent, error) {
 			return nil, errors.New("lab_host_unsupported_or_invalid")
 		}
 	}
-	if !labNoSymlinkDirectory(g.AppRoot, false) {
+	if !labNoSymlinkDirectory(g.AppRoot, false) || !(&labHost{g: g}).dedicatedHost() {
 		return nil, errors.New("lab_guard_invalid")
 	}
 	journal, err := openLabJournal(g)
@@ -224,6 +226,12 @@ func (h *labHost) identity(ctx context.Context) (LabObservation, string) {
 		if !ok {
 			continue
 		}
+		if strings.TrimPrefix(key, "MODULEOS_") == "SSE_MAX_DURATION" {
+			// The server must not end a stream before the controller renews it.
+			if d, err := time.ParseDuration(value); err != nil || d <= streamRollover {
+				return LabObservation{}, "candidate_mismatch"
+			}
+		}
 		if _, wanted := limits[key]; !wanted {
 			continue
 		}
@@ -249,7 +257,7 @@ func (h *labHost) perform(ctx context.Context, r LabRequest) (LabObservation, st
 	// The journal already fenced the previous writer. Fence faults with it, also
 	// when the checks below refuse this request.
 	h.recovery = h.recovery || r.Action == LabRecover
-	if h.g.NativeHost != nil && !h.dedicatedHost() {
+	if !h.dedicatedHost() {
 		return LabObservation{}, "guard_invalid"
 	}
 	o, reason := h.identity(ctx)
@@ -265,6 +273,11 @@ func (h *labHost) perform(ctx context.Context, r LabRequest) (LabObservation, st
 	case LabResources:
 		return h.resourceSample(ctx, o)
 	case LabControlKill, LabControlTerm:
+		// Swarm may have replaced the process that the controller observed. A
+		// replacement gets no signal, and the single attempt stays unused.
+		if r.Process != o.ControlProcess {
+			return o, "owner_mismatch"
+		}
 		return h.stopControl(ctx, r.Action, o)
 	case LabIdentity, LabRecover:
 		return o, "ok"
@@ -428,6 +441,10 @@ func (h *labHost) application(ctx context.Context, r LabRequest, o LabObservatio
 	spec, _ := json.Marshal(service.Spec)
 	o.Service = hashLab([]byte(service.ID))
 	o.Spec = hashLab(spec)
+	if r.Application == h.g.RunID+"-disk" {
+		// Only this fixture needs the proof.
+		o.Environment = pressureObserved(h.g.RunID, service.Spec.TaskTemplate.ContainerSpec.Env)
+	}
 	o.Task = hashLab([]byte(strings.Join(ids, "\n")))
 	o.Image = config
 	o.Generation = r.Generation
@@ -525,16 +542,39 @@ func (h *labHost) markerCommand(parent context.Context, containerID, action stri
 	return out.buffer.Bytes(), nil
 }
 
+func foreignSpec(g LabGuard, name string, label map[string]string) swarm.ServiceSpec {
+	replicas := uint64(1)
+	return swarm.ServiceSpec{Annotations: swarm.Annotations{Name: name, Labels: label}, TaskTemplate: swarm.TaskSpec{ContainerSpec: &swarm.ContainerSpec{Image: g.FixtureA, Labels: label, Env: []string{"OPS_MARKER=" + g.RunID, "OPS_CRASH=0", "GENESIS_RUN_ID=" + g.RunID}}}, Mode: swarm.ServiceMode{Replicated: &swarm.ReplicatedService{Replicas: &replicas}}}
+}
+
+// foreignUnchanged compares what this run requested when it died before it could
+// record the complete specification with the defaults that Docker adds. Callers
+// also require that Swarm holds no previous specification: it was never updated.
+func foreignUnchanged(a, want swarm.ServiceSpec) bool {
+	c, w := a.TaskTemplate.ContainerSpec, want.TaskTemplate.ContainerSpec
+	return c != nil && a.Mode.Replicated != nil && a.Mode.Replicated.Replicas != nil && *a.Mode.Replicated.Replicas == *want.Mode.Replicated.Replicas &&
+		a.Name == want.Name && maps.Equal(a.Labels, want.Labels) && maps.Equal(c.Labels, w.Labels) && c.Image == w.Image && slices.Equal(c.Env, w.Env) &&
+		len(c.Mounts)+len(c.Secrets)+len(c.Configs)+len(c.Command)+len(c.Args)+len(a.TaskTemplate.Networks) == 0 &&
+		(a.EndpointSpec == nil || len(a.EndpointSpec.Ports) == 0)
+}
+
+// foreignCreateGrace is below the two minutes that cleanup keeps polling.
+const foreignCreateGrace = time.Minute
+
 func markerContent(run string) []byte { return []byte("moduleos-genesis-bind-v1\n" + run + "\n") }
 
 func (h *labHost) foreign(ctx context.Context, r LabRequest, o LabObservation) (LabObservation, string) {
 	name := "moduleos_" + r.Application
 	path := filepath.Join(h.g.StateDir, "foreign.json")
+	// The record grows with each step. The token precedes the create request, so
+	// a service whose create response or inspection was lost stays provable.
 	type record struct {
-		Run  string `json:"run"`
-		ID   string `json:"id"`
-		Spec string `json:"spec"`
+		Run   string `json:"run"`
+		Token string `json:"token"`
+		ID    string `json:"id"`
+		Spec  string `json:"spec"`
 	}
+	const tokenLabel = "io.moduleos.genesis.foreign"
 	var saved record
 	if r.Action == LabForeignCreate {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
@@ -546,29 +586,29 @@ func (h *labHost) foreign(ctx context.Context, r LabRequest, o LabObservation) (
 			}
 			return o, "owner_mismatch"
 		}
-		replicas := uint64(1)
-		label := map[string]string{"io.moduleos.genesis.run": h.g.RunID}
-		created, err := h.cli.ServiceCreate(ctx, client.ServiceCreateOptions{Spec: swarm.ServiceSpec{Annotations: swarm.Annotations{Name: name, Labels: label}, TaskTemplate: swarm.TaskSpec{ContainerSpec: &swarm.ContainerSpec{Image: h.g.FixtureA, Labels: label, Env: []string{"OPS_MARKER=" + h.g.RunID, "OPS_CRASH=0", "GENESIS_RUN_ID=" + h.g.RunID}}}, Mode: swarm.ServiceMode{Replicated: &swarm.ReplicatedService{Replicas: &replicas}}}, QueryRegistry: false})
+		token, err := freshNonce()
+		if err != nil {
+			return o, "internal"
+		}
+		saved = record{Run: h.g.RunID, Token: token}
+		if savePrivate(path, saved) != nil {
+			return o, "internal"
+		}
+		created, err := h.cli.ServiceCreate(ctx, client.ServiceCreateOptions{Spec: foreignSpec(h.g, name, map[string]string{"io.moduleos.genesis.run": h.g.RunID, tokenLabel: token}), QueryRegistry: false})
 		if err != nil || !swarmID.MatchString(created.ID) {
 			return o, "transport"
+		}
+		saved.ID = created.ID
+		if savePrivate(path, saved) != nil {
+			return o, "internal"
 		}
 		x, err := h.cli.ServiceInspect(ctx, created.ID, client.ServiceInspectOptions{})
 		if err != nil {
 			return o, "transport"
 		}
 		raw, _ := json.Marshal(x.Service.Spec)
-		saved = record{h.g.RunID, created.ID, hashLab(raw)}
-		data, _ := json.Marshal(saved)
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return o, "internal"
-		}
-		n, err := f.Write(data)
-		if err == nil && n == len(data) {
-			err = f.Sync()
-		}
-		closeErr := f.Close()
-		if err != nil || n != len(data) || closeErr != nil {
+		saved.Spec = hashLab(raw)
+		if savePrivate(path, saved) != nil {
 			return o, "internal"
 		}
 	} else {
@@ -587,8 +627,38 @@ func (h *labHost) foreign(ctx context.Context, r LabRequest, o LabObservation) (
 			}
 		}
 		data, err := privateLabRead(path, 4096)
-		if err != nil || strict(data, &saved) != nil || saved.Run != h.g.RunID || !swarmID.MatchString(saved.ID) || !digest.MatchString(saved.Spec) {
+		if err != nil || strict(data, &saved) != nil || saved.Run != h.g.RunID || !labSession.MatchString(saved.Token) || saved.ID != "" && !swarmID.MatchString(saved.ID) || saved.Spec != "" && !digest.MatchString(saved.Spec) {
 			return o, "scope_invalid"
+		}
+		if r.Action != LabForeignRemove && (saved.ID == "" || saved.Spec == "") {
+			return o, "scope_invalid"
+		}
+		if saved.ID == "" {
+			x, err := h.cli.ServiceInspect(ctx, name, client.ServiceInspectOptions{})
+			if errdefs.IsNotFound(err) {
+				containers, err := h.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("label", "com.docker.swarm.service.name="+name)})
+				if err != nil {
+					return o, "transport"
+				}
+				// Docker may still finish a create request that timed out here.
+				info, err := os.Stat(path)
+				if len(containers.Items) != 0 || err != nil || time.Since(info.ModTime()) < foreignCreateGrace {
+					return o, "not_converged"
+				}
+				o.Absent = true
+				return o, "ok"
+			}
+			if err != nil {
+				return o, "transport"
+			}
+			if !swarmID.MatchString(x.Service.ID) || x.Service.PreviousSpec != nil || !foreignUnchanged(x.Service.Spec, foreignSpec(h.g, name, map[string]string{"io.moduleos.genesis.run": h.g.RunID, tokenLabel: saved.Token})) {
+				return o, "owner_mismatch"
+			}
+			// Removal below is by ID and must be repeatable after the service is gone.
+			saved.ID = x.Service.ID
+			if savePrivate(path, saved) != nil {
+				return o, "internal"
+			}
 		}
 	}
 	target := name
@@ -612,7 +682,7 @@ func (h *labHost) foreign(ctx context.Context, r LabRequest, o LabObservation) (
 		return o, "transport"
 	}
 	raw, _ := json.Marshal(x.Service.Spec)
-	if x.Service.ID != saved.ID || x.Service.Spec.Labels["io.moduleos.genesis.run"] != h.g.RunID || x.Service.Spec.Labels["moduleos.managed"] != "" || hashLab(raw) != saved.Spec {
+	if x.Service.ID != saved.ID || x.Service.Spec.Labels["io.moduleos.genesis.run"] != h.g.RunID || x.Service.Spec.Labels[tokenLabel] != saved.Token || x.Service.Spec.Labels["moduleos.managed"] != "" || saved.Spec != "" && hashLab(raw) != saved.Spec || saved.Spec == "" && (x.Service.PreviousSpec != nil || !foreignUnchanged(x.Service.Spec, foreignSpec(h.g, name, map[string]string{"io.moduleos.genesis.run": h.g.RunID, tokenLabel: saved.Token}))) {
 		return o, "owner_mismatch"
 	}
 	o.Service = hashLab([]byte(saved.ID))

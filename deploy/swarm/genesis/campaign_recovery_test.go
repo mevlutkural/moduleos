@@ -3,9 +3,13 @@ package genesis
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,7 +20,7 @@ func recoveryFixture(t *testing.T) (RecoveryOptions, *liveModel, []byte, *LabCli
 	t.Helper()
 	o, m := liveModelOptions(t, "")
 	var transcript bytes.Buffer
-	sink := &campaignSink{w: &transcript, run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
+	sink := &campaignSink{w: &transcript, key: o.LabKey, run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
 	b := newCampaignRuntime(ControllerOptions{Mode: ControllerFullRehearsal, Disposable: true, BaseURL: o.APIBase, TargetPlatform: o.Guard.Platform, Expected: o.Expected, Credential: o.APIKey, RequestTimeout: time.Second, FixtureImage: o.Guard.FixtureA, CandidateManifest: imageDigest(o.Guard.CandidateReference), Campaign: &CampaignInputs{Guard: o.Guard, LabBase: o.LabBase, LabKey: o.LabKey, SingleController: true}})
 	t.Cleanup(b.close)
 	if err := b.prepare(context.Background(), sink.emit); err != nil {
@@ -34,7 +38,7 @@ func recoveryFixture(t *testing.T) (RecoveryOptions, *liveModel, []byte, *LabCli
 
 func runRecovery(t *testing.T, o RecoveryOptions, evidence []byte, reversed func(ScenarioID, string) bool) RecoveryResult {
 	t.Helper()
-	ledger, err := readRecoveryLedger(bytes.NewReader(evidence), o.Guard)
+	ledger, err := readRecoveryLedger(bytes.NewReader(evidence), o.Guard, o.LabKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +85,7 @@ func TestRecoveryRemovesOnlyRecordedFixturesAfterControllerDeath(t *testing.T) {
 
 func TestRecoveryRefusesForeignIncarnationAndOpenFault(t *testing.T) {
 	o, m, evidence, _ := recoveryFixture(t)
-	ledger, err := readRecoveryLedger(bytes.NewReader(evidence), o.Guard)
+	ledger, err := readRecoveryLedger(bytes.NewReader(evidence), o.Guard, o.LabKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +103,7 @@ func TestRecoveryRefusesForeignIncarnationAndOpenFault(t *testing.T) {
 	}
 
 	o, m, evidence, _ = recoveryFixture(t)
-	if ledger, err = readRecoveryLedger(bytes.NewReader(evidence), o.Guard); err != nil {
+	if ledger, err = readRecoveryLedger(bytes.NewReader(evidence), o.Guard, o.LabKey); err != nil {
 		t.Fatal(err)
 	}
 	ledger.leases[DiskPressure] = testDigest("lease")
@@ -121,13 +125,25 @@ func TestRecoveryLedgerRefusesEditedTranscript(t *testing.T) {
 		"missing": bytes.Join(append(append([][]byte{}, lines[:2]...), lines[3:]...), nil),
 		"renamed": bytes.Replace(evidence, []byte("-marker"), []byte("-parker"), 1),
 	} {
-		if _, err := readRecoveryLedger(bytes.NewReader(data), o.Guard); err == nil {
+		if _, err := readRecoveryLedger(bytes.NewReader(data), o.Guard, o.LabKey); err == nil {
 			t.Fatal("accepted", name)
+		}
+	}
+	// A transcript with a consistent hash chain but without the private key.
+	var forged bytes.Buffer
+	for _, key := range []Credential{{}, {strings.Repeat("x", 64)}} {
+		forged.Reset()
+		sink := &campaignSink{w: &forged, key: key, run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
+		if err := sink.emit(CampaignEvent{Type: "cleanup_finished"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readRecoveryLedger(bytes.NewReader(forged.Bytes()), o.Guard, o.LabKey); err == nil {
+			t.Fatal("unauthenticated transcript accepted")
 		}
 	}
 	other := o.Guard
 	other.RunID = "genesis-bbbbbbbbbbbbbbbb"
-	if _, err := readRecoveryLedger(bytes.NewReader(evidence), other); err == nil {
+	if _, err := readRecoveryLedger(bytes.NewReader(evidence), other, o.LabKey); err == nil {
 		t.Fatal("another run's transcript accepted")
 	}
 }
@@ -212,7 +228,7 @@ func TestRecoveryRequiresTheCreatedIdentity(t *testing.T) {
 	o, m, _, _ := recoveryFixture(t)
 	// The intent is durable, but the run died before any create response.
 	var transcript bytes.Buffer
-	sink := &campaignSink{w: &transcript, run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
+	sink := &campaignSink{w: &transcript, key: o.LabKey, run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
 	name, slug := o.Guard.RunID+"-replay", o.Guard.RunID+"-p1"
 	for i, target := range []string{name, slug} {
 		if err := sink.emit(CampaignEvent{Type: "live", Live: &LiveEvent{Schema: LiveVersion, RunID: o.Guard.RunID, Sequence: uint64(i + 1), Kind: "intent", Stage: "fixture_intent", Application: target}}); err != nil {
@@ -224,7 +240,7 @@ func TestRecoveryRequiresTheCreatedIdentity(t *testing.T) {
 	if err := sink.emit(CampaignEvent{Type: "api", API: read}); err != nil {
 		t.Fatal(err)
 	}
-	l, err := readRecoveryLedger(bytes.NewReader(transcript.Bytes()), o.Guard)
+	l, err := readRecoveryLedger(bytes.NewReader(transcript.Bytes()), o.Guard, o.LabKey)
 	if err != nil || l.apps[name] == nil || len(l.apps[name].ids) != 0 || len(l.projects) != 1 || l.projects[0].id != "" {
 		t.Fatal("intent became an identity", err)
 	}
@@ -291,7 +307,7 @@ func TestRecoveryFencesFaultsAcrossRestart(t *testing.T) {
 }
 
 func TestRecoveryRemovesHalfPreparedMarker(t *testing.T) {
-	for _, state := range []string{"run_only", "unowned", "staged", "removed_marker", "foreign_file", "unseeded_file", "intent_only"} {
+	for _, state := range []string{"run_only", "unowned", "staged", "removed_marker", "foreign_file", "unseeded_file", "intent_only", "replaced"} {
 		t.Run(state, func(t *testing.T) {
 			g := testLabGuard(t)
 			h, engine := newLabEngineFixture(t, g)
@@ -313,8 +329,13 @@ func TestRecoveryRemovesHalfPreparedMarker(t *testing.T) {
 				if err := os.Remove(filepath.Join(run, "marker")); err != nil {
 					t.Fatal(err)
 				}
+			case "replaced":
+				// A finished directory belongs to the fixture user, not to the agent.
+				if saveMarkerLedger(g, "prepared") != nil {
+					t.Fatal("fixture")
+				}
 			case "staged":
-				if saveMarkerLedger(g, "prepared") != nil || os.WriteFile(filepath.Join(g.StateDir, "marker.next"), []byte("{"), 0600) != nil || saveMarkerLedger(g, "prepared") != nil {
+				if os.WriteFile(filepath.Join(g.StateDir, "marker.next"), []byte("{"), 0600) != nil || saveMarkerLedger(g, "created") != nil {
 					t.Fatal("abandoned staging file blocks the marker ledger")
 				}
 			case "foreign_file", "unseeded_file":
@@ -330,7 +351,7 @@ func TestRecoveryRemovesHalfPreparedMarker(t *testing.T) {
 			h.recovery = true
 			_, reason := h.cleanupMarker(context.Background(), marker, LabObservation{})
 			_, err := os.Lstat(run)
-			if state == "foreign_file" || state == "unseeded_file" || state == "intent_only" {
+			if state == "foreign_file" || state == "unseeded_file" || state == "intent_only" || state == "replaced" {
 				if reason == "ok" || err != nil {
 					t.Fatal("unproven resource removed", reason)
 				}
@@ -340,5 +361,136 @@ func TestRecoveryRemovesHalfPreparedMarker(t *testing.T) {
 				t.Fatal("marker left behind", reason, err)
 			}
 		})
+	}
+}
+
+func TestRecoveryWaitsForTheDependencyToWorkAgain(t *testing.T) {
+	g, key, _ := nativeTestGuard(t)
+	for _, id := range []ScenarioID{IngressLoss, RegistryFailure, DiskPressure} {
+		var calls atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			call := calls.Add(1)
+			var req NativeRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				t.Error("request")
+				return
+			}
+			v := NativeReceipt{Schema: NativeVersion, Run: g.RunID, Operation: req.Operation, Scenario: req.Scenario, Nonce: req.Nonce, Lease: req.Lease, Scope: nativeScope(g), Stage: "restored", Reason: "ok", Restored: call > 1}
+			_ = json.NewEncoder(w).Encode(signNative(v, key))
+		}))
+		c, err := newNativeClient(s.URL, g, Credential{strings.Repeat("b", 64)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := int32(2)
+		if id == DiskPressure {
+			want = 1 // later checks use the control plane itself
+		}
+		if !recoveryReversed(context.Background(), c, id, testDigest("lease")) || calls.Load() != want {
+			t.Error("reversal accepted before the dependency works", id, calls.Load())
+		}
+		c.close()
+		s.Close()
+	}
+}
+
+func TestRecoveryExcludesALiveControllerAndACopy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "evidence.jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = LockEvidence(f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = OpenRecoveryEvidence(path); err != ErrEvidenceHeld {
+		t.Fatal("recovery started beside a live controller", err)
+	}
+	key := Credential{strings.Repeat("k", 64)}
+	original := transcriptKey(key, evidenceFile{f})
+	f.Close()
+	r, err := OpenRecoveryEvidence(path)
+	if err != nil {
+		t.Fatal("lock of a dead controller remained", err)
+	}
+	defer r.Close()
+	if transcriptKey(key, r) != original {
+		t.Fatal("original transcript refused")
+	}
+	second, err := os.OpenFile(path+"-copy", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if transcriptKey(key, evidenceFile{second}) == original {
+		t.Fatal("a copy has the authority of the original")
+	}
+}
+
+type evidenceFile struct{ *os.File }
+
+func (f evidenceFile) EvidenceID() string { return EvidenceID(f.File) }
+
+func TestRecoveryWaitsForAnUnansweredCreate(t *testing.T) {
+	o, m, _, _ := recoveryFixture(t)
+	var transcript bytes.Buffer
+	sink := &campaignSink{w: &transcript, key: o.LabKey, run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
+	name := o.Guard.RunID + "-replay"
+	if err := sink.emit(CampaignEvent{Type: "live", Live: &LiveEvent{Schema: LiveVersion, RunID: o.Guard.RunID, Sequence: 1, Kind: "intent", Stage: "fixture_intent", Application: name}}); err != nil {
+		t.Fatal(err)
+	}
+	// The control plane finishes the dead controller's request after the takeover.
+	o.settle = 3 * time.Second
+	late := time.AfterFunc(time.Second, func() {
+		m.mu.Lock()
+		m.apps[name] = replayApp{ID: fixtureUUID, ProjectID: fixtureUUID, Name: name, DesiredGeneration: 1}
+		m.mu.Unlock()
+	})
+	defer late.Stop()
+	if r := runRecovery(t, o, transcript.Bytes(), nil); r.End != "incomplete" || r.Applications != 0 || r.Unresolved[0] != name {
+		t.Fatalf("a late create was reported as clean: %+v", r)
+	}
+}
+
+func TestRecoverCampaignNeedsTheLockedTranscript(t *testing.T) {
+	o, _, _, _ := recoveryFixture(t)
+	if r := RecoverCampaign(context.Background(), o); r.End != "configuration_invalid" {
+		t.Fatal("recovery without a locked transcript", r.End)
+	}
+	path := filepath.Join(t.TempDir(), "evidence.jsonl")
+	// A transcript of a writer without a file has no authority either.
+	var transcript bytes.Buffer
+	sink := &campaignSink{w: &transcript, key: transcriptKey(o.LabKey, &transcript), run: o.Guard.RunID, clock: realCampaignClock{}, chunkFirst: 1}
+	if err := sink.emit(CampaignEvent{Type: "cleanup_finished"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, transcript.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e, err := OpenRecoveryEvidence(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	o.Evidence = e
+	o.Guard, _, _ = nativeTestGuard(t)
+	o.Expected.Commit = o.Guard.Source
+	if r := RecoverCampaign(context.Background(), o); r.End != "recovery_evidence_invalid" {
+		t.Fatal("unbound transcript accepted", r.End)
+	}
+}
+
+func TestDiskEnvironmentProofNeverHashesUnknownValues(t *testing.T) {
+	run := "genesis-aaaaaaaaaaaaaaaa"
+	var env []string
+	for k, v := range pressureValues(run, 3) {
+		env = append(env, k+"="+v)
+	}
+	if pressureObserved(run, env) != pressureEnvironment(run, 3) {
+		t.Fatal("synthetic payload not recognized")
+	}
+	env[0] += "x"
+	if got := pressureObserved(run, env); got == environmentProof(env) || got != pressureObserved(run, []string{"SECRET=1"}) {
+		t.Fatal("unknown environment hashed")
 	}
 }

@@ -139,6 +139,7 @@ type CampaignEvent struct {
 	Dispatch         *NativeDispatch      `json:"dispatch,omitempty"`
 	NativeCapturedNS int64                `json:"native_captured_ns,omitempty"`
 	Reason           string               `json:"reason,omitempty"`
+	Auth             string               `json:"auth,omitempty"` // must stay last; see authenticateEvidence
 }
 
 type CampaignManifest struct {

@@ -21,6 +21,7 @@ type semanticModel struct {
 	collector, watchdog string
 	lease               string
 	direct              bool
+	afterRestoration    func()
 }
 
 func (s *semanticModel) add(e CampaignEvent) {
@@ -219,6 +220,9 @@ func (s *semanticModel) finish() {
 	}
 	s.n(op, "restored", true, false, true, volume)
 	s.phase(Restoration)
+	if s.afterRestoration != nil {
+		s.afterRestoration()
+	}
 	if s.id == EngineRestart || s.id == Restore || s.id == Rotation || s.id == Reboot || s.id == DiskPressure {
 		s.states("after")
 	}
@@ -265,6 +269,75 @@ func TestIndependentScenarioReaderVerifiesEmbeddedNativeFaultSignature(t *testin
 	}
 }
 
+func TestSemanticDiskProvesTheLastAcknowledgedPayload(t *testing.T) {
+	for _, mode := range []string{"created", "created_changed", "created_unobserved", "accepted", "accepted_lost_value", "accepted_previous", "accepted_unproven", "created_unrestored", "created_replayed"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newSemanticNativeModel(t, DiskPressure)
+			name := s.g.RunID + "-disk"
+			generation := int64(1)
+			read := func() {
+				s.add(CampaignEvent{Type: "api", API: &APIProof{Schema: semanticVersion, Action: "read", Method: "GET", Name: name, Auth: "primary", Request: hashLab(nil), HTTP: 200, HistoryCount: -1, ETag: TagProof{fixtureUUID, generation}, App: &AppProof{State: "running", RunState: "running", ID: fixtureUUID, Project: deploymentUUID, Name: name, Generation: generation, Image: imageDigest(s.g.FixtureA)}}})
+			}
+			var first *LabReceipt
+			runtime := func(spec, environment string) {
+				r := s.lab(LabApplication, name, fixtureUUID, generation, "a")
+				r.Observation.Spec, r.Observation.Environment = testDigest(spec), environment
+				r.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(s.agent, canonicalLabReceipt(*r)))
+				if first == nil {
+					first = r
+				}
+				s.addLab(r)
+			}
+			update := func(entries, code int) {
+				p := APIProof{Schema: semanticVersion, Action: "update", Method: "PATCH", Name: name, Auth: "primary", Request: hashLab(pressurePayload(s.g.RunID, entries)), HTTP: code, HistoryCount: -1, IfMatch: TagProof{fixtureUUID, generation}}
+				if code == 202 {
+					generation++
+					p.ETag, p.OperationGeneration = TagProof{fixtureUUID, generation}, generation
+					p.App = &AppProof{State: "pending", RunState: "running", ID: fixtureUUID, Project: deploymentUUID, Name: name, Generation: generation, Observed: generation - 1, Image: imageDigest(s.g.FixtureA)}
+				}
+				s.add(CampaignEvent{Type: "api", API: &p})
+			}
+			read()
+			if mode != "created_unobserved" {
+				runtime("created", "")
+			}
+			spec, environment := "created", ""
+			if strings.HasPrefix(mode, "accepted") {
+				update(1, 202)
+				update(2, 202)
+				read()
+				spec, environment = "accepted", pressureEnvironment(s.g.RunID, 2)
+				update(3, 500)
+			} else {
+				update(1, 500)
+			}
+			switch mode {
+			case "created_changed":
+				spec = "changed"
+			case "accepted_lost_value":
+				environment = environmentProof([]string{"OPS_CRASH=0", "OPS_MARKER=" + s.g.RunID})
+			case "accepted_previous":
+				environment = pressureEnvironment(s.g.RunID, 1)
+			case "accepted_unproven":
+				environment = ""
+			}
+			read()
+			switch mode {
+			case "created_unrestored": // seen only while the disk was still full
+				runtime(spec, environment)
+			case "created_replayed": // the signed receipt from before the fault
+				s.afterRestoration = func() { s.addLab(first) }
+			default:
+				s.afterRestoration = func() { runtime(spec, environment) }
+			}
+			s.finish()
+			if e := s.verify(); (e == nil) != (mode == "created" || mode == "accepted") {
+				t.Fatal(e)
+			}
+		})
+	}
+}
+
 func TestSemanticNativeRestorationRequiresObservedStateAndIndependentLease(t *testing.T) {
 	for _, id := range []ScenarioID{EngineRestart, Restore, Rotation, Reboot, DiskPressure} {
 		t.Run(string(id), func(t *testing.T) {
@@ -283,6 +356,7 @@ func TestSemanticNativeRestorationRequiresObservedStateAndIndependentLease(t *te
 			if id == DiskPressure {
 				p := APIProof{Schema: semanticVersion, Action: "read", Method: "GET", Name: s.g.RunID + "-disk", Auth: "primary", Request: hashLab(nil), HTTP: 200, HistoryCount: -1, ETag: TagProof{fixtureUUID, 1}, App: &AppProof{State: "running", RunState: "running", ID: fixtureUUID, Project: deploymentUUID, Name: s.g.RunID + "-disk", Generation: 1, Image: imageDigest(s.g.FixtureA)}}
 				s.add(CampaignEvent{Type: "api", API: &p})
+				s.addLab(s.lab(LabApplication, p.Name, fixtureUUID, 1, "a"))
 				q := p
 				q.Action = "update"
 				q.Method = "PATCH"
@@ -291,7 +365,7 @@ func TestSemanticNativeRestorationRequiresObservedStateAndIndependentLease(t *te
 				q.IfMatch = p.ETag
 				s.add(CampaignEvent{Type: "api", API: &q})
 				s.add(CampaignEvent{Type: "api", API: &p})
-				s.addLab(s.lab(LabApplication, p.Name, fixtureUUID, 1, "a"))
+				s.afterRestoration = func() { s.addLab(s.lab(LabApplication, p.Name, fixtureUUID, 1, "a")) }
 			}
 			s.finish()
 			if e := s.verify(); e != nil {

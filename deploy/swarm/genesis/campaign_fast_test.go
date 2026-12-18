@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -122,7 +123,9 @@ func TestOnHostLaneBindsLocalLatencyAndMutationCAS(t *testing.T) {
 	bridge := Credential{strings.Repeat("y", 32)}
 	app := g.RunID + "-p0a0"
 	tag := fmt.Sprintf(`"app:%s:1"`, fixtureUUID)
+	var received atomic.Int32
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if r.Header.Get("Authorization") != "Bearer "+apiKey.value {
 			t.Error("unexpected upstream auth")
@@ -146,10 +149,21 @@ func TestOnHostLaneBindsLocalLatencyAndMutationCAS(t *testing.T) {
 			return
 		}
 		w.Header().Set("ETag", tag)
-		fmt.Fprintf(w, `{"id":%q,"name":%q,"desired_generation":1,"observed_generation":1}`, fixtureUUID, app)
+		fmt.Fprintf(w, `{"id":%q,"project_id":%q,"name":%q,"image":%q,"desired_generation":1,"observed_generation":1,"observed_state":"running","desired_run_state":"running","replicas":1,"env_vars":{"SECRET":"leaked value"}}`, fixtureUUID, deploymentUUID, app, g.FixtureA)
 	}))
 	defer api.Close()
-	h := newHostLaneServer(api.URL, g, key, testDigest("agent"), func(context.Context) bool { return true })
+	var bound atomic.Bool
+	var turnover atomic.Bool // another holder at every check
+	var checks atomic.Int64
+	h := newHostLaneServer(api.URL, g, key, testDigest("agent"), func(context.Context) string {
+		if !bound.Load() {
+			return ""
+		}
+		if turnover.Load() {
+			return fmt.Sprint("container-", checks.Add(1))
+		}
+		return "container"
+	})
 	defer h.transport.CloseIdleConnections()
 	a := &LabAgent{key: bridge, hostLanes: h}
 	const tunnelDelay = 100 * time.Millisecond
@@ -164,6 +178,10 @@ func TestOnHostLaneBindsLocalLatencyAndMutationCAS(t *testing.T) {
 	defer c.hostLanes.transport.CloseIdleConnections()
 	job := &hostLaneJob{at: int64(time.Minute)}
 	ctx := context.WithValue(context.Background(), hostLaneJobKey{}, job)
+	if _, err := c.call(ctx, "POST", "/api/v1/apps/"+app+"/scale", []byte(`{"replicas":2}`), tag, true); err == nil || received.Load() != 0 {
+		t.Fatal("credential sent to an unverified listener")
+	}
+	bound.Store(true)
 	start := time.Now()
 	r, err := c.call(ctx, "POST", "/api/v1/apps/"+app+"/scale", []byte(`{"replicas":2}`), tag, true)
 	row := ControllerRow{Lane: MutationLane, Status: "mutation_accepted", HTTP: r.code, LatencyNS: r.latency, Identity: fixtureUUID, Generation: 2, HostTiming: job.receipt}
@@ -175,12 +193,57 @@ func TestOnHostLaneBindsLocalLatencyAndMutationCAS(t *testing.T) {
 	if verifyHostLaneSample(e, g, true, h.collector) {
 		t.Fatal("receipt replayed at another slot")
 	}
+	// The port may change hands while the agent lives.
+	count := received.Load()
+	bound.Store(false)
+	if _, err = c.call(ctx, "POST", "/api/v1/apps/"+app+"/scale", []byte(`{"replicas":2}`), tag, true); err == nil || received.Load() != count {
+		t.Fatal("credential sent after the listener changed")
+	}
+	bound.Store(true)
+	turnover.Store(true) // between the dial and the request
+	if _, err = c.call(ctx, "GET", "/api/v1/apps/"+app, nil, "", true); err == nil || received.Load() != count {
+		t.Fatal("credential sent on a connection that another holder may have accepted")
+	}
+	turnover.Store(false)
+	h.fence(context.Background())
+	if _, err = c.call(ctx, "POST", "/api/v1/apps/"+app+"/scale", []byte(`{"replicas":2}`), tag, true); err == nil || received.Load() != count {
+		t.Fatal("old controller changed a fixture after the takeover")
+	}
 	if _, err = c.call(ctx, "POST", "/api/v1/apps/foreign/scale", []byte(`{"replicas":2}`), tag, true); err == nil {
 		t.Fatal("foreign target accepted")
 	}
 	r, err = c.call(ctx, "GET", "/api/v1/apps/"+app, nil, "", true)
 	if err != nil || r.code != 200 || job.receipt.Operation != "read" {
 		t.Fatal("read bypassed lane", err)
+	}
+	if strings.Contains(string(r.body), "env_vars") || strings.Contains(string(r.body), "leaked") {
+		t.Fatal("agent forwarded a field that the controller does not check")
+	}
+}
+
+func TestHostLaneBodyContainsOnlyCheckedFields(t *testing.T) {
+	ready := `{"status":"not_ready","code":"docker_unavailable","components":{"database":"ready","docker":"unavailable","swarm":"not_checked","ingress":"not_checked"}}`
+	for _, tc := range []struct {
+		name, operation string
+		code            int
+		body, want      string
+		refused         bool
+	}{
+		{name: "live", operation: "live", code: 200, body: `{"status":"live"}`, want: `{"status":"live"}`},
+		{name: "live_extra", operation: "live", code: 200, body: `{"status":"live","path":"/var/lib"}`, refused: true},
+		{name: "live_text", operation: "live", code: 200, body: `{"status":"open /var/lib: denied"}`, refused: true},
+		{name: "not_ready", operation: "ready", code: 503, body: ready, want: ready},
+		{name: "proxy", operation: "ready", code: 503, body: "dial unix /var/run/docker.sock", want: ""},
+		{name: "internal_error", operation: "read", code: 500, body: `{"error":"open /var/lib/moduleos"}`, want: ""},
+		{name: "refused_scale", operation: "scale", code: 412, body: `{"error":"raw"}`, want: ""},
+		{name: "scale_text", operation: "scale", code: 202, body: `{"operation":"scale","resource":"other","status":"accepted","generation":2}`, refused: true},
+		{name: "version_path", operation: "version", code: 200, body: `{"version":"/var/lib/moduleos","commit":"` + strings.Repeat("a", 40) + `","build_date":"2026-12-17T00:00:00Z"}`, refused: true},
+		{name: "version", operation: "version", code: 200, body: `{"version":"0.1.0-rc.1","commit":"` + strings.Repeat("a", 40) + `","build_date":"2026-12-17T00:00:00Z"}`, want: `{"version":"0.1.0-rc.1","commit":"` + strings.Repeat("a", 40) + `","build_date":"2026-12-17T00:00:00Z"}`},
+	} {
+		got, err := laneBody(tc.operation, "app", tc.code, []byte(tc.body))
+		if (err != nil) != tc.refused || string(got) != tc.want {
+			t.Error(tc.name, string(got), err)
+		}
 	}
 }
 

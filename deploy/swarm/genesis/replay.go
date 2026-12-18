@@ -33,7 +33,7 @@ type ReplayOptions struct {
 	Expected                              ExpectedBuild
 	Credential                            Credential
 	Image                                 string                          // existing immutable fixture; no pull/build/registry provisioning
-	FixtureMarker                         string                          // optional synthetic operations fixture marker; not arbitrary environment input
+	FixtureMarker                         string                          // operations fixture marker, generated when empty; not arbitrary environment input
 	FixtureRun                            string                          // optional guarded campaign run; fixes its one replay fixture name
 	Observe                               func(Kind, ReplayReceipt) error // synchronous evidence, never a shell hook
 	Timeout, RequestTimeout, PollInterval time.Duration
@@ -343,10 +343,11 @@ func ReplayLostResponse(parent context.Context, o ReplayOptions) (result ReplayR
 		fail("fixture_exists_or_unknown", false)
 		return
 	}
-	var env map[string]string
-	if o.FixtureMarker != "" {
-		env = map[string]string{"OPS_MARKER": o.FixtureMarker, "OPS_CRASH": "0"}
+	marker := o.FixtureMarker
+	if marker == "" {
+		marker = "genesis-" + result.Correlation[:16] // the fixture does not start without one
 	}
+	env := map[string]string{"OPS_MARKER": marker, "OPS_CRASH": "0"}
 	create, _ := json.Marshal(struct {
 		Name     string            `json:"name"`
 		Project  string            `json:"project_slug"`

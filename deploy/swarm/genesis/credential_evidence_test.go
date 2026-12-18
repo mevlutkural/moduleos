@@ -35,4 +35,16 @@ func TestEvidenceFileNeverWaitsForANamedPipe(t *testing.T) {
 		t.Fatal(e, size)
 	}
 	f.Close()
+	// Recovery also needs a private file that only this user could write.
+	r, e := OpenRecoveryEvidence(regular)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r.Close()
+	if os.Chmod(regular, 0640) != nil {
+		t.Fatal("fixture")
+	}
+	if _, e = OpenRecoveryEvidence(regular); e == nil {
+		t.Fatal("shared transcript accepted for recovery")
+	}
 }

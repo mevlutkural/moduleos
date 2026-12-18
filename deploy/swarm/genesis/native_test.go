@@ -214,18 +214,18 @@ func TestNativePrivateLedgerAtomicUnknownStateAndStreamingHash(t *testing.T) {
 	if os.WriteFile(filepath.Join(d, "db"), bytes.Repeat([]byte("data"), 1<<16), 0600) != nil {
 		t.Fatal("fixture")
 	}
-	a, e := nativeDirectoryHash(d)
+	a, e := nativeDirectoryHash(t.Context(), d)
 	if e != nil {
 		t.Fatal(e)
 	}
-	b, e := nativeDirectoryHash(d)
+	b, e := nativeDirectoryHash(t.Context(), d)
 	if e != nil || a != b {
 		t.Fatal("non-deterministic hash")
 	}
 	if os.Symlink(filepath.Join(d, "db"), filepath.Join(d, "symlink")) != nil {
 		t.Fatal("fixture")
 	}
-	if _, e = nativeDirectoryHash(d); e == nil {
+	if _, e = nativeDirectoryHash(t.Context(), d); e == nil {
 		t.Fatal("symlink accepted")
 	}
 }
@@ -293,6 +293,12 @@ func TestIndependentWitnessNoResumeNoOverlapNoForgedCheckpoints(t *testing.T) {
 		t.Fatal("release before physical commit")
 	}
 	a.stage = "committed"
+	deadline := w.lease.deadline
+	w.lease.deadline = time.Now()
+	if r := witnessRequest(t, w, WitnessRelease, func(r *WitnessRequest) { r.Scenario = SocketLoss; r.Lease = testDigest("lease") }); r.Stage != "refused" {
+		t.Fatal("release after the deadline")
+	}
+	w.lease.deadline = deadline
 	if r := witnessRequest(t, w, WitnessRelease, func(r *WitnessRequest) { r.Scenario = SocketLoss; r.Lease = testDigest("lease") }); r.Stage != "recorded" {
 		t.Fatal("release")
 	}

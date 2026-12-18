@@ -78,7 +78,8 @@ qualification `one_hour_pass`.
 
 Three layers remove an active fault: the controller's own cleanup on SIGTERM;
 the witness, which reverses the fault when it is stopped or when the lease
-expires; and the lease timer inside the agent. On amd64 `ExecStopPost=` stops the
+expires; and the lease timer inside the agent, which then also removes the unused
+copy, Secret or relay of that fault. On amd64 `ExecStopPost=` stops the
 witness after every controller exit, including SIGKILL, and `OnFailure=` starts
 `moduleos-genesis-recover.service`.
 
@@ -89,10 +90,16 @@ no longer act or start a fault, and checks or finishes the reversal. It then wai
 until the running control-plane task uses its original mounts, and removes the
 volume copy or Secret of an aborted fault.
 
-It deletes an application or project only if its UUID matches a create response in
+The transcript must be the original private file, not a copy. The controller locks it
+while it runs, so recovery refuses with `controller_still_running` until that process
+is gone. Each line carries a MAC under the lab key, so recovery also refuses an
+edited transcript and one from an older harness.
+Recovery deletes an application or project only if its UUID matches a create response in
 that transcript. A name with an intent but no recorded response stays under
-`unresolved`, for example when the controller died between the request and the
-answer. Check such a resource yourself before you delete it. Recovery can be
+`unresolved` if the resource exists, for example when the controller died between the
+request and the answer. Check such a resource yourself before you delete it. The API
+deletes a project by name only, so do not use the run's project names for anything
+else. Recovery can be
 repeated. `recovered` or `already_clean` exit 0; `incomplete` lists what is left.
 Recovery cleans the target. It never completes or qualifies a run: start again
 with a fresh guard and run ID.
@@ -142,6 +149,12 @@ by case, reboot from its command; SSE slot reuse <=30s. Resources include CPU,
 RSS, FDs, disk/free, DB/WAL, restarts and OOM. Equal early/late windows and
 individual uninterrupted process intervals are checked; planned restarts cannot
 hide unbounded growth. RSS/FD growth uses max(20%,32MiB) / max(20%,8FDs).
+OOM covers the running control-plane container and every retained container of
+the same service, so a task replaced between two samples cannot hide a kill. A
+kill retained from before the run also counts; start on a fresh service.
+Every accepted scale keeps its own 120-second deadline: a mutation freeze and the
+end of the collection wait for it, and the offline reader requires an observation
+within it.
 Only predeclared case-specific impairments have exclusions. Actual errors,
 failed injections, ambiguous acceptance, OOM, identity loss, unknown effects and
 cleanup failure are not silently reclassified as healthy.
@@ -377,12 +390,16 @@ those exact scanner bytes into the protected snapshot, then executes that copy.
 The execution receipt binds both archive hashes and the expanded content tree;
 scan completion must precede assurance issuance and be fresh at witness start.
 An arbitrary checkout's untracked files cannot enter this scan. The output
-contains two asset references, not raw scanner output or paths. Use those as
-`govulncheck` and `govuln_execution` in `AssuranceProof`.
+contains two asset references, not raw scanner output or paths. Scan both
+shipped platforms with the build settings of the image: `--target linux/amd64` gives
+`govulncheck` and `govuln_execution` in `AssuranceProof`, and `--target linux/arm64`
+gives the two fields of `govulncheck_arm64`. A scan for the collecting host alone
+would miss Linux-only code.
 
 ```sh
 "$GENESIS_BIN/proof" --mode capture-govuln \
   --candidate "$GENESIS_PROOF_STORE/candidate.json" --trust "$GENESIS_TRUST" \
+  --target linux/amd64 \
   --scanner "$GENESIS_GOVULNCHECK_1_1_4" --directory "$GENESIS_PROOF_STORE"
 ```
 
@@ -489,6 +506,9 @@ An interrupted rehearsal can successfully delete its owned application/marker
 fixtures yet still fail cleanup: native full-run finalization requires every
 mandatory native case to be committed. Those are separate facts. Missing native
 finalization or project absence is not a cleanup pass and is never suppressed.
+The transcript records the UUID, the deletion and the final 404 of every project.
+The reader requires them from 2026-12-18. For an earlier transcript it relies on
+the controller, which also finished its cleanup only after every 404.
 
 Only the authorized lab operator installs/enables the exact agent inside the
 dedicated guest. Use persistent private paths and fixed root-owned binaries:

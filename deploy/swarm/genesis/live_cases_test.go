@@ -207,7 +207,10 @@ func (m *liveModel) handle(w http.ResponseWriter, r *http.Request) {
 			m.mu.Unlock()
 		}()
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, ": connected\n\nevent: log\ndata: {\"stream\":\"stdout\",\"message\":%q}\n\n", "ops-"+m.g.RunID+"-a")
+		fmt.Fprintf(w, ": connected\n\nevent: log\ndata: {\"stream\":\"stdout\",\"message\":%q}\n", "ops-"+m.g.RunID+"-a")
+		if m.mode != "partial_event" {
+			fmt.Fprint(w, "\n")
+		}
 		w.(http.Flusher).Flush()
 		select {
 		case <-r.Context().Done():
@@ -486,6 +489,16 @@ func TestLiveSSEPermitsBoundedServerSideLeaseRelease(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("streams left open")
 		}
+	}
+}
+
+func TestLiveSSEPartialEventIsNotAdmission(t *testing.T) {
+	o, _ := liveModelOptions(t, "partial_event")
+	o.Case = SSECase
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if r := RunLiveCases(ctx, o, io.Discard); r.End == "completed_subset" {
+		t.Fatal("an event without its blank line was delivered")
 	}
 }
 

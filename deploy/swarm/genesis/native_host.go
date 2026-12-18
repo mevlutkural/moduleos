@@ -23,6 +23,7 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/mevlutkural/moduleos/deploy/swarm/operations"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
@@ -45,6 +46,7 @@ type nativeState struct {
 	OriginalVolume  string              `json:"original_volume"`
 	Data            string              `json:"data"`
 	Secret          string              `json:"secret"`
+	SecretName      string              `json:"secret_name,omitempty"`
 	Pressure        *nativeFileIdentity `json:"pressure,omitempty"`
 	Arm             *WitnessArm         `json:"arm,omitempty"`
 	EffectStarted   bool                `json:"effect_started"`
@@ -75,6 +77,41 @@ type nativeFaultHost struct {
 	relay          *operations.Relay
 	relayAvailable bool
 	timers         map[ScenarioID]*time.Timer
+	offlineIO      chan struct{} // closed when the latest offline read or copy ended
+}
+
+// offline runs file work that a stalled disk can block. At the end of ctx the
+// caller continues and releases the agent lock, so a reversal can start. The
+// work may only read the original volume and write the restore copy, which stays
+// until the work has ended.
+func (n *nativeFaultHost) offline(ctx context.Context, work func() error) error {
+	if n.offlineBusy() {
+		return errors.New("native_io_pending")
+	}
+	ended, result := make(chan struct{}), make(chan error, 1)
+	n.offlineIO = ended
+	go func() {
+		defer close(ended)
+		result <- work()
+	}()
+	select {
+	case e := <-result:
+		<-ended
+		return e
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (n *nativeFaultHost) offlineBusy() bool {
+	if n.offlineIO == nil {
+		return false
+	}
+	select {
+	case <-n.offlineIO:
+		return false
+	default:
+		return true
+	}
 }
 
 func loadSigningKey(path, expected string) (ed25519.PrivateKey, error) {
@@ -166,6 +203,23 @@ func (n *nativeFaultHost) engine(ctx context.Context) error {
 	}
 	return nil
 }
+
+// engineStarted waits for the actual Engine of the guard within the time that an
+// agent request has left.
+func (n *nativeFaultHost) engineStarted(ctx context.Context) error {
+	ctx, stop := context.WithTimeout(ctx, 35*time.Second)
+	defer stop()
+	for {
+		if nativeUnitActive(ctx, "docker.service") == "active" && n.engine(ctx) == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("native_engine_not_started")
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
 func (n *nativeFaultHost) control(ctx context.Context) (swarm.Service, error) {
 	x, e := n.h.cli.ServiceInspect(ctx, n.h.g.ControlServiceID, client.ServiceInspectOptions{})
 	if e != nil {
@@ -192,12 +246,26 @@ func nativeIngressTarget(g LabGuard, v swarm.Service) bool {
 	return g.Faults != nil && v.ID == g.Faults.IngressService && v.ID != g.ControlServiceID && v.Spec.Labels["io.moduleos.genesis.run"] == g.RunID && v.Spec.Labels["moduleos.managed"] != "true" && v.Spec.Labels["moduleos.app.id"] == "" && v.Spec.TaskTemplate.ContainerSpec != nil && v.Spec.TaskTemplate.ContainerSpec.Image == g.Faults.IngressImage && v.Spec.Mode.Replicated != nil && v.Spec.Mode.Replicated.Replicas != nil
 }
 func (n *nativeFaultHost) volume(ctx context.Context, name string) (string, string, error) {
-	v, e := n.h.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
-	if e != nil || v.Volume.Name != name || v.Volume.Driver != "local" || len(v.Volume.Options) != 0 || !labDirectoryOwnedBy(v.Volume.Mountpoint, false, 0, 65532) {
+	path, id, e := n.volumeIdentity(ctx, name)
+	if e != nil || !labDirectoryOwnedBy(path, false, 0, 65532) {
 		return "", "", errors.New("native_volume_invalid")
 	}
-	id := hashLab([]byte(v.Volume.Name + "|" + v.Volume.CreatedAt + "|" + v.Volume.Mountpoint))
-	return v.Volume.Mountpoint, id, nil
+	return path, id, nil
+}
+
+// volumeIdentity asks only the Engine. A reversal uses it, because the disk of
+// the volume may not answer.
+func (n *nativeFaultHost) volumeIdentity(ctx context.Context, name string) (string, string, error) {
+	v, e := n.h.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
+	// The database check puts the path into a URI, where these have a meaning.
+	if e != nil || v.Volume.Name != name || v.Volume.Driver != "local" || len(v.Volume.Options) != 0 || strings.ContainsAny(v.Volume.Mountpoint, "?#%") {
+		return "", "", errors.New("native_volume_invalid")
+	}
+	return v.Volume.Mountpoint, hashLab([]byte(v.Volume.Name + "|" + v.Volume.CreatedAt + "|" + v.Volume.Mountpoint)), nil
+}
+func (n *nativeFaultHost) registryOwned(c container.InspectResponse) bool {
+	f := n.h.g.Faults
+	return c.ID == f.RegistryContainer && c.Name == "/"+f.RegistryName && c.Image == f.RegistryConfig
 }
 func (n *nativeFaultHost) activeVolume() string {
 	if s, e := n.state(Restore); e == nil && s.Stage == "committed" {
@@ -465,6 +533,8 @@ func (n *nativeFaultHost) update(ctx context.Context, s *nativeState, spec swarm
 	if e = n.persist(s); e != nil {
 		return e
 	}
+	// Also when the specification already matches: an earlier update with a lost
+	// response may still be pending, and the new version makes Swarm refuse it.
 	_, e = n.h.cli.ServiceUpdate(ctx, t.ID, client.ServiceUpdateOptions{Version: t.Version, Spec: spec, QueryRegistry: false})
 	return e
 }
@@ -529,8 +599,12 @@ func (n *nativeFaultHost) inject(ctx context.Context, s *nativeState) error {
 	case Reboot:
 		return nativeUnitCommand(ctx, "reboot_guest", n.h.g.RunID)
 	case RegistryFailure:
+		c, e := n.h.cli.ContainerInspect(ctx, n.h.g.Faults.RegistryContainer, client.ContainerInspectOptions{})
+		if e != nil || !n.registryOwned(c.Container) {
+			return errors.New("native_registry_changed")
+		}
 		timeout := 5
-		_, e := n.h.cli.ContainerStop(ctx, n.h.g.Faults.RegistryContainer, client.ContainerStopOptions{Timeout: &timeout})
+		_, e = n.h.cli.ContainerStop(ctx, n.h.g.Faults.RegistryContainer, client.ContainerStopOptions{Timeout: &timeout})
 		return e
 	case IngressLoss:
 		spec := cloneSpec(s.Before)
@@ -608,17 +682,19 @@ func (n *nativeFaultHost) restoreCopy(ctx context.Context, s *nativeState) error
 	if e != nil || len(users.Items) != 0 {
 		return errors.New("native_volume_in_use")
 	}
-	before, e := nativeDirectoryHash(p)
-	if e != nil {
+	var before string
+	if e = n.offline(ctx, func() (err error) { before, err = nativeDirectoryHash(ctx, p); return }); e != nil {
 		return e
 	}
 	s.Data = before
-	s.VolumeName = n.h.g.RunID + "-restore"
+	name := n.h.g.RunID + "-restore"
+	if _, e = n.h.cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{}); !errdefs.IsNotFound(e) {
+		return errors.New("native_restore_exists")
+	}
+	// The recorded name means that this fault tried to create the volume.
+	s.VolumeName = name
 	if e = n.persist(s); e != nil {
 		return e
-	}
-	if _, e = n.h.cli.VolumeInspect(ctx, s.VolumeName, client.VolumeInspectOptions{}); !errdefs.IsNotFound(e) {
-		return errors.New("native_restore_exists")
 	}
 	v, e := n.h.cli.VolumeCreate(ctx, client.VolumeCreateOptions{Name: s.VolumeName, Driver: "local", Labels: s.ownerLabels()})
 	if e != nil {
@@ -631,22 +707,26 @@ func (n *nativeFaultHost) restoreCopy(ctx context.Context, s *nativeState) error
 	if e != nil || dst == p || vid == identity {
 		return errors.New("native_restore_not_distinct")
 	}
-	if e = operations.CopyOfflineDirectory(p, dst); e != nil {
+	data, schema := s.Data, n.h.g.Faults.SchemaVersion
+	if e = n.offline(ctx, func() error {
+		if e := operations.CopyOfflineDirectory(p, dst); e != nil {
+			return e
+		}
+		if after, e := nativeDirectoryHash(ctx, dst); e != nil || after != data {
+			return errors.New("native_restore_bytes")
+		}
+		if e := nativeSyncDirectory(dst); e != nil {
+			return e
+		}
+		if e := operations.CheckOfflineDatabase(filepath.Join(dst, "moduleos.db"), schema); e != nil {
+			return e
+		}
+		if source, e := nativeDirectoryHash(ctx, p); e != nil || source != data {
+			return errors.New("native_source_changed")
+		}
+		return nil
+	}); e != nil {
 		return e
-	}
-	after, e := nativeDirectoryHash(dst)
-	if e != nil || before != after {
-		return errors.New("native_restore_bytes")
-	}
-	if e = nativeSyncDirectory(dst); e != nil {
-		return e
-	}
-	if e = operations.CheckOfflineDatabase(filepath.Join(dst, "moduleos.db"), n.h.g.Faults.SchemaVersion); e != nil {
-		return e
-	}
-	source, e := nativeDirectoryHash(p)
-	if e != nil || source != before {
-		return errors.New("native_source_changed")
 	}
 	s.VolumeIdentity = vid
 	if e = n.persist(s); e != nil {
@@ -669,6 +749,11 @@ func (n *nativeFaultHost) rotate(ctx context.Context, s *nativeState) error {
 	name := n.h.g.RunID + "-api-key"
 	if _, e = n.h.cli.SecretInspect(ctx, name, client.SecretInspectOptions{}); !errdefs.IsNotFound(e) {
 		return errors.New("native_secret_exists")
+	}
+	// The recorded name means that this fault tried to create the Secret.
+	s.SecretName = name
+	if e = n.persist(s); e != nil {
+		return e
 	}
 	v, e := n.h.cli.SecretCreate(ctx, client.SecretCreateOptions{Spec: swarm.SecretSpec{Annotations: swarm.Annotations{Name: name, Labels: s.ownerLabels()}, Data: []byte(key.value)}})
 	if e != nil || !swarmID.MatchString(v.ID) {
@@ -768,7 +853,7 @@ func (n *nativeFaultHost) observe(ctx context.Context, s *nativeState, r *Native
 			}
 		}
 		r.Impaired = *t.Spec.Mode.Replicated.Replicas == 0 && running == 0
-		r.Restored = specHash(t.Spec) == specHash(s.Before) && running == 1
+		r.Restored = specHash(t.Spec) == specHash(s.Before) && uint64(running) == *s.Before.Mode.Replicated.Replicas
 	case DiskPressure:
 		r.Impaired = s.WriteFailed && s.Pressure != nil && nativePressureExists(n.h.g.Faults.DiskMount, n.h.g.RunID, *s.Pressure)
 		r.Restored = s.Pressure != nil && !r.Impaired && (s.Stage == "restored" || s.Stage == "committed")
@@ -792,7 +877,8 @@ func (n *nativeFaultHost) observe(ctx context.Context, s *nativeState, r *Native
 			}
 			// Same readonly PRAGMA integrity/FK/schema checker used by the
 			// restore proof; no SQLite write, checkpoint or process stop.
-			if e = operations.CheckOfflineDatabase(file, n.h.g.Faults.SchemaVersion); e != nil || ctx.Err() != nil {
+			schema := n.h.g.Faults.SchemaVersion
+			if e = n.offline(ctx, func() error { return operations.CheckOfflineDatabase(file, schema) }); e != nil || ctx.Err() != nil {
 				return errors.New("native_database_integrity")
 			}
 			r.Database = &DatabaseProof{Integrity: "ok", ForeignKeys: 0, Schema: n.h.g.Faults.SchemaVersion}
@@ -849,6 +935,10 @@ func (n *nativeFaultHost) reverse(ctx context.Context, s *nativeState) error {
 		if e := nativeUnitCommand(ctx, "start_engine", s.Run); e != nil {
 			return e
 		}
+		// systemd only queued the start. The watchdogs retry until Docker answers.
+		if e := n.engineStarted(ctx); e != nil {
+			return e
+		}
 	case Reboot:
 		boot, e := nativeBoot()
 		if e != nil {
@@ -861,7 +951,7 @@ func (n *nativeFaultHost) reverse(ctx context.Context, s *nativeState) error {
 		}
 	case RegistryFailure:
 		c, e := n.h.cli.ContainerInspect(ctx, n.h.g.Faults.RegistryContainer, client.ContainerInspectOptions{})
-		if e != nil || c.Container.Image != n.h.g.Faults.RegistryConfig || c.Container.Name != "/"+n.h.g.Faults.RegistryName {
+		if e != nil || !n.registryOwned(c.Container) {
 			return errors.New("native_registry_changed")
 		}
 		if c.Container.State == nil {
@@ -873,6 +963,10 @@ func (n *nativeFaultHost) reverse(ctx context.Context, s *nativeState) error {
 			}
 		}
 	case DiskPressure:
+		// The agent may have stopped between creating the file and recording it.
+		if s.Pressure == nil && s.EffectStarted && !nativePressureCleared(n.h.g.Faults.DiskMount, s.Run) {
+			return errors.New("native_pressure_unproven")
+		}
 		if s.Pressure != nil {
 			if e := nativePressureRemove(n.h.g.Faults.DiskMount, s.Run, *s.Pressure); e != nil {
 				return e
@@ -887,6 +981,11 @@ func (n *nativeFaultHost) reverse(ctx context.Context, s *nativeState) error {
 			return e
 		}
 	case IngressLoss, Restore, Rotation:
+		if s.Scenario == Restore {
+			if _, identity, e := n.volumeIdentity(ctx, s.OriginalVolume); e != nil || identity != n.h.g.NativeHost.DataVolume {
+				return errors.New("native_volume_changed")
+			}
+		}
 		if e := n.update(ctx, s, s.Before); e != nil {
 			return e
 		}
@@ -930,13 +1029,18 @@ func (n *nativeFaultHost) settle(ctx context.Context, s *nativeState) error {
 			n.relay.Close()
 			n.relay = nil
 		}
+		// A killed agent leaves its socket in its private directory.
+		path := filepath.Join(n.h.g.StateDir, "docker-relay.sock")
+		if info, e := os.Lstat(path); e == nil && info.Mode()&os.ModeSocket != 0 {
+			return os.Remove(path)
+		}
 	case Restore:
 		if !mounted("/var/lib/moduleos", func(name, _ string) bool { return name == s.OriginalVolume }) {
 			return errors.New("native_not_settled")
 		}
 		// A recreated volume has the same name. Then the copy may be the only
 		// intact database, so it stays.
-		if _, identity, e := n.volume(ctx, s.OriginalVolume); e != nil || identity != n.h.g.NativeHost.DataVolume {
+		if _, identity, e := n.volumeIdentity(ctx, s.OriginalVolume); e != nil || identity != n.h.g.NativeHost.DataVolume {
 			return errors.New("native_volume_changed")
 		}
 		return n.removeRestoreCopy(ctx, s)
@@ -958,6 +1062,9 @@ func (n *nativeFaultHost) removeRestoreCopy(ctx context.Context, s *nativeState)
 	}
 	if s.VolumeName != s.Run+"-restore" || s.VolumeName == s.OriginalVolume {
 		return errors.New("native_restore_owner")
+	}
+	if n.offlineBusy() {
+		return errors.New("native_io_pending")
 	}
 	v, e := n.h.cli.VolumeInspect(ctx, s.VolumeName, client.VolumeInspectOptions{})
 	if errdefs.IsNotFound(e) {
@@ -983,10 +1090,13 @@ func (n *nativeFaultHost) removeRestoreCopy(ctx context.Context, s *nativeState)
 }
 
 func (n *nativeFaultHost) removeRotatedSecret(ctx context.Context, s *nativeState) error {
-	if !s.EffectStarted {
+	if s.SecretName == "" {
 		return nil
 	}
 	name := s.Run + "-api-key"
+	if s.SecretName != name {
+		return errors.New("native_secret_owner")
+	}
 	v, e := n.h.cli.SecretInspect(ctx, name, client.SecretInspectOptions{})
 	if errdefs.IsNotFound(e) {
 		return nil
@@ -998,7 +1108,7 @@ func (n *nativeFaultHost) removeRotatedSecret(ctx context.Context, s *nativeStat
 	return e
 }
 
-func nativeDirectoryHash(path string) (string, error) {
+func nativeDirectoryHash(ctx context.Context, path string) (string, error) {
 	root, e := os.OpenRoot(path)
 	if e != nil {
 		return "", e
@@ -1027,7 +1137,7 @@ func nativeDirectoryHash(path string) (string, error) {
 		if e != nil {
 			return "", e
 		}
-		h, e := hashNativeFile(f)
+		h, e := hashNativeReader(f, contextReader{ctx, f})
 		f.Close()
 		if e != nil {
 			return "", e
@@ -1036,13 +1146,27 @@ func nativeDirectoryHash(path string) (string, error) {
 	}
 	return hashLab([]byte(strings.Join(parts, "\n"))), nil
 }
-func hashNativeFile(f *os.File) (string, error) {
+
+// contextReader stops a long read between two blocks.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if e := r.ctx.Err(); e != nil {
+		return 0, e
+	}
+	return r.reader.Read(p)
+}
+func hashNativeFile(f *os.File) (string, error) { return hashNativeReader(f, f) }
+func hashNativeReader(f *os.File, r io.Reader) (string, error) {
 	before, e := f.Stat()
 	if e != nil || !before.Mode().IsRegular() || before.Size() > 512<<20 {
 		return "", errors.New("native_file_invalid")
 	}
 	h := sha256.New()
-	n, e := io.Copy(h, io.LimitReader(f, 512<<20+1))
+	n, e := io.Copy(h, io.LimitReader(r, 512<<20+1))
 	after, e2 := f.Stat()
 	if e != nil || e2 != nil || n != before.Size() || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return "", errors.New("native_file_changed")
@@ -1139,27 +1263,42 @@ func (n *nativeFaultHost) execute(ctx context.Context, req NativeRequest) (r Nat
 			e = n.settle(ctx, s)
 		}
 	case NativeResume:
-		if s.Scenario != SocketLoss || !s.EffectStarted || n.relay == nil {
+		if s.Scenario != SocketLoss || !s.EffectStarted || n.relay == nil || s.Stage == "restored" || s.Stage == "committed" {
 			e = errors.New("native_scope_invalid")
-		} else {
+		} else if s.Stage != "dependency_restored" {
 			n.relay.SetAvailable(true)
 			n.relayAvailable = true
 			s.Stage = "dependency_restored"
 			e = n.persist(s)
 		}
 	case NativeCommit:
-		if e = n.observe(ctx, s, &r); e == nil && r.Restored && s.EffectStarted && (s.Scenario != SocketLoss || s.Stage == "restored") {
+		if s.Stage != "committed" {
+			if s.expired() {
+				e = errors.New("native_lease_expired")
+				break
+			}
+			e = n.observe(ctx, s, &r)
+			if e == nil && (!r.Restored || !s.EffectStarted || (s.Scenario == SocketLoss || s.Scenario == EngineRestart) && s.Stage != "restored") {
+				e = errors.New("native_not_restored")
+			}
+			if e == nil && s.expired() {
+				e = errors.New("native_lease_expired") // the observation took too long
+			}
+			if e != nil {
+				break
+			}
 			s.Stage = "committed"
-			e = n.persist(s)
-			if s.Scenario == SocketLoss && n.relay != nil {
-				n.relay.Close()
-				n.relay = nil
+			if e = n.persist(s); e != nil {
+				break // the reversal timer stays armed
 			}
-			if t := n.timers[s.Scenario]; t != nil {
-				t.Stop()
-			}
-		} else if e == nil {
-			e = errors.New("native_not_restored")
+		}
+		// Also for a repeat: the first attempt may have stopped after the rename.
+		if s.Scenario == SocketLoss && n.relay != nil {
+			n.relay.Close()
+			n.relay = nil
+		}
+		if t := n.timers[s.Scenario]; t != nil {
+			t.Stop()
 		}
 	}
 	if e != nil {
@@ -1250,6 +1389,15 @@ func (n *nativeFaultHost) finalize(ctx context.Context, r *NativeReceipt) error 
 	r.Volume = id
 	return nil
 }
+
+// expired also holds for a fault without a lease.
+func (s *nativeState) expired() bool {
+	if s.Arm == nil {
+		return true
+	}
+	expires, e := time.Parse(time.RFC3339Nano, s.Arm.ExpiresUTC)
+	return e != nil || !time.Now().Before(expires)
+}
 func (n *nativeFaultHost) armTimer(s *nativeState) {
 	if s.Arm == nil || n.timers[s.Scenario] != nil {
 		return
@@ -1275,7 +1423,10 @@ func (n *nativeFaultHost) watch(id ScenarioID, delay, retry time.Duration) {
 		defer stop()
 		state, e := n.state(id)
 		if e == nil && state.Stage != "committed" {
-			e = n.reverse(ctx, state)
+			// Nothing else cleans up when no recovery follows.
+			if e = n.reverse(ctx, state); e == nil && state.Stage == "restored" {
+				e = n.settle(ctx, state)
+			}
 		}
 		if e != nil {
 			n.watch(id, retry, min(2*retry, time.Minute))

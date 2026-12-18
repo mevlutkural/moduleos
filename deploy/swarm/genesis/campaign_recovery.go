@@ -16,13 +16,20 @@ const RecoveryVersion = "genesis-recovery-v1"
 
 const recoveryRunBudget = 25 * time.Minute
 
+// recoverySettle lets the control plane finish a create request that the dead
+// controller sent last. Until then a 404 does not prove that nothing was created.
+const recoverySettle = time.Minute
+
 type RecoveryOptions struct {
 	Guard             LabGuard
 	Expected          ExpectedBuild
 	APIBase, LabBase  string
 	APIKey, RotateKey Credential
 	LabKey            Credential
-	Evidence          io.Reader
+	// Evidence holds the exclusive lock of the original transcript, so no live
+	// controller writes to the API during the recovery.
+	Evidence *RecoveryEvidence
+	settle   time.Duration
 }
 
 type RecoveryResult struct {
@@ -52,7 +59,7 @@ type recoveryOwnedProject struct{ slug, id string }
 // readRecoveryLedger accepts the durable prefix of an interrupted transcript.
 // A torn last line is expected after a crash; anything else out of sequence is
 // refused, because deletion must not act on an edited ownership record.
-func readRecoveryLedger(input io.Reader, g LabGuard) (*recoveryLedger, error) {
+func readRecoveryLedger(input io.Reader, g LabGuard, key Credential) (*recoveryLedger, error) {
 	refused := errors.New("recovery_evidence_invalid")
 	if input == nil || !g.validate() {
 		return nil, refused
@@ -72,7 +79,7 @@ func readRecoveryLedger(input io.Reader, g LabGuard) (*recoveryLedger, error) {
 	for scan.Scan() {
 		line := scan.Bytes()
 		var e CampaignEvent
-		if decodeLab(line, &e) != nil || !validCampaignEvent(e, g.RunID) || e.Schema != CampaignVersion || e.RunID != g.RunID || e.Sequence != sequence+1 || e.Previous != previous {
+		if !authenticEvidence(key, line) || decodeLab(line, &e) != nil || !validCampaignEvent(e, g.RunID) || e.Schema != CampaignVersion || e.RunID != g.RunID || e.Sequence != sequence+1 || e.Previous != previous {
 			return nil, refused
 		}
 		sequence, previous = e.Sequence, hashLab(line)
@@ -136,15 +143,19 @@ func recoveryProject(run, name string) bool {
 // continuing beside it. It may be repeated.
 func RecoverCampaign(parent context.Context, o RecoveryOptions) (r RecoveryResult) {
 	r = RecoveryResult{Schema: RecoveryVersion, RunID: o.Guard.RunID, Qualification: NotQualified, End: "configuration_invalid", Unresolved: []string{}}
-	if parent == nil || !o.Guard.validate() || o.Guard.Faults == nil || o.Expected.Commit != o.Guard.Source || len(o.APIKey.value) < 32 || len(o.LabKey.value) < 32 || o.APIKey.value == o.LabKey.value {
+	if parent == nil || o.Evidence == nil || o.Evidence.EvidenceID() == "" || !o.Guard.validate() || o.Guard.Faults == nil || o.Expected.Commit != o.Guard.Source || len(o.APIKey.value) < 32 || len(o.LabKey.value) < 32 || o.APIKey.value == o.LabKey.value {
 		return
 	}
 	api, _, err := (ObserverOptions{BaseURL: o.APIBase, TargetPlatform: o.Guard.Platform, Expected: o.Expected, Duration: time.Second, Interval: time.Second, RequestTimeout: 5 * time.Second}).validate()
 	if err != nil {
 		return
 	}
-	o.APIBase = api
-	ledger, err := readRecoveryLedger(o.Evidence, o.Guard)
+	o.APIBase, o.settle = api, recoverySettle
+	if _, err = o.Evidence.f.Seek(0, io.SeekStart); err != nil {
+		r.End = "recovery_evidence_invalid"
+		return
+	}
+	ledger, err := readRecoveryLedger(o.Evidence.f, o.Guard, transcriptKey(o.LabKey, o.Evidence))
 	if err != nil {
 		r.End = err.Error()
 		return
@@ -178,6 +189,7 @@ func RecoverCampaign(parent context.Context, o RecoveryOptions) (r RecoveryResul
 func recoverOwned(ctx context.Context, o RecoveryOptions, ledger *recoveryLedger, lab *LabClient, reversed func(ScenarioID, string) bool, r *RecoveryResult) {
 	unresolved := func(name string) { r.Unresolved = append(r.Unresolved, name) }
 	r.End = "incomplete"
+	settled := time.Now().Add(o.settle)
 	// The takeover is recorded even when the control plane is still down; only
 	// a refused or unanswered lease stops here, before any mutation.
 	if receipt, e := lab.Do(ctx, LabRequest{Action: LabRecover}); e != nil && (receipt.Schema == "" || recoveryLeaseRefused(receipt.Reason)) {
@@ -229,7 +241,7 @@ func recoverOwned(ctx context.Context, o RecoveryOptions, ledger *recoveryLedger
 				markerID = id
 			}
 		}
-		if recoverApp(ctx, c, name, ledger.apps[name]) {
+		if recoverApp(ctx, c, name, ledger.apps[name], settled) {
 			r.Applications++
 		} else {
 			unresolved(name)
@@ -245,7 +257,7 @@ func recoverOwned(ctx context.Context, o RecoveryOptions, ledger *recoveryLedger
 		unresolved("marker_directory")
 	}
 	for _, p := range ledger.projects {
-		if recoverProject(ctx, c, p) {
+		if recoverProject(ctx, c, p, settled) {
 			r.Projects++
 		} else {
 			unresolved(p.slug)
@@ -271,7 +283,10 @@ func recoveryReversed(ctx context.Context, native *nativeClient, id ScenarioID, 
 	defer stop()
 	for ctx.Err() == nil {
 		v, e := native.call(ctx, NativeReverse, id, lease, nil)
-		if e == nil && (v.Stage == "restored" || v.Stage == "committed") {
+		// Swarm or Docker may accept the reversal of these dependencies long
+		// before they work again, and no later check uses them.
+		settled := v.Restored || id != IngressLoss && id != RegistryFailure
+		if e == nil && (v.Stage == "restored" && settled || v.Stage == "committed") {
 			return true
 		}
 		select {
@@ -318,7 +333,23 @@ func recoveryReady(ctx context.Context, c *liveCases, o RecoveryOptions) bool {
 	}) == nil
 }
 
-func recoverApp(ctx context.Context, c *liveCases, name string, owned *recoveryApp) bool {
+// recoveryNeverCreated resolves an intent without a recorded response. Anything
+// that appears under the name is not proven to be the run's own.
+func recoveryNeverCreated(ctx context.Context, c *liveCases, path string, settled time.Time) bool {
+	return c.wait(ctx, 2*recoverySettle, func(ctx context.Context) (bool, error) {
+		late := time.Now().After(settled)
+		v, e := c.http.call(ctx, "GET", path, nil, "", true)
+		if e != nil || v.code != 404 {
+			return false, errors.New("recovery_unproven")
+		}
+		return late, nil
+	}) == nil
+}
+
+func recoverApp(ctx context.Context, c *liveCases, name string, owned *recoveryApp, settled time.Time) bool {
+	if len(owned.ids) == 0 {
+		return recoveryNeverCreated(ctx, c, "/api/v1/apps/"+name, settled)
+	}
 	v, e := c.http.call(ctx, "GET", "/api/v1/apps/"+name, nil, "", true)
 	if e != nil {
 		return false
@@ -356,8 +387,15 @@ func recoveryAbsent(ctx context.Context, c *liveCases, name, id string) bool {
 	}) == nil
 }
 
-func recoverProject(ctx context.Context, c *liveCases, owned recoveryOwnedProject) bool {
+// recoverProject checks the UUID and then deletes by slug, because the API has no
+// conditional project deletion. Nothing can replace the project in between: the
+// slug contains the random run ID, and only the holder of the transcript lock
+// creates or deletes under it. Normal cleanup relies on the same exclusion.
+func recoverProject(ctx context.Context, c *liveCases, owned recoveryOwnedProject, settled time.Time) bool {
 	path := "/api/v1/projects/" + owned.slug
+	if owned.id == "" {
+		return recoveryNeverCreated(ctx, c, path, settled)
+	}
 	v, e := c.http.call(ctx, "GET", path, nil, "", true)
 	if e != nil {
 		return false

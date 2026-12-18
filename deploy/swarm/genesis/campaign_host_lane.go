@@ -12,14 +12,20 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/moby/moby/api/types/swarm"
 	"github.com/moby/moby/client"
 )
 
@@ -134,15 +140,39 @@ type hostLaneServer struct {
 	client    *http.Client
 	transport *http.Transport
 	slots     chan struct{}
-	bound     func(context.Context) bool
+	mutating  chan struct{}
+	bound     func(context.Context) string // the holder of the port, or empty
+	fenced    atomic.Bool                  // a recovery took over
 	g         LabGuard
 	key       ed25519.PrivateKey
 	collector string
 }
 
-func newHostLaneServer(base string, g LabGuard, key ed25519.PrivateKey, collector string, bound func(context.Context) bool) *hostLaneServer {
+func newHostLaneServer(base string, g LabGuard, key ed25519.PrivateKey, collector string, bound func(context.Context) string) *hostLaneServer {
 	c, t := loopbackClient(base, 10*time.Second)
-	return &hostLaneServer{base, c, t, make(chan struct{}, 6), bound, g, key, collector}
+	return &hostLaneServer{base: base, client: c, transport: t, slots: make(chan struct{}, 6), mutating: make(chan struct{}, 6), bound: bound, g: g, key: key, collector: collector}
+}
+
+// fence refuses further mutations and waits for those already sent. It stays in
+// place when the wait ends early.
+func (h *hostLaneServer) fence(ctx context.Context) {
+	if h == nil {
+		return
+	}
+	h.fenced.Store(true)
+	for held := range cap(h.mutating) {
+		select {
+		case h.mutating <- struct{}{}:
+		case <-ctx.Done():
+			for range held {
+				<-h.mutating
+			}
+			return
+		}
+	}
+	for range cap(h.mutating) {
+		<-h.mutating
+	}
 }
 
 // HostLaneOrigin reads the optional private origin alongside the actual guard.
@@ -159,6 +189,80 @@ func HostLaneOrigin(guardPath string) (string, error) {
 	return ObserverBase(strings.TrimSpace(string(data)))
 }
 
+// dial opens the connection that carries a credential. While one and the same
+// container holds the port before and after the dial, no other process can have
+// accepted it. The returned duration leaves the checks out.
+func (h *hostLaneServer) dial(ctx context.Context) (net.Conn, time.Duration, error) {
+	holder := h.bound(ctx)
+	if holder == "" {
+		return nil, 0, errHostLaneInvalid
+	}
+	start := time.Now()
+	conn, err := h.transport.DialContext(ctx, "tcp", strings.TrimPrefix(h.base, "http://"))
+	dialled := time.Since(start)
+	if err != nil {
+		return nil, 0, err
+	}
+	if h.bound(ctx) != holder {
+		conn.Close()
+		return nil, 0, errHostLaneInvalid
+	}
+	return conn, dialled, nil
+}
+
+// laneBound names the running control-plane container that holds the port now.
+// The service keeps its declaration also while no task is running.
+func (h *labHost) laneBound(ctx context.Context, host string, port uint64) string {
+	origin, e := netip.ParseAddr(host)
+	if e != nil || port == 0 || !h.dedicatedHost() {
+		return ""
+	}
+	info, e := h.cli.Info(ctx, client.InfoOptions{})
+	if e != nil || info.Info.ID != h.g.EngineID {
+		return ""
+	}
+	s, e := h.cli.ServiceInspect(ctx, h.g.ControlServiceID, client.ServiceInspectOptions{})
+	if e != nil || s.Service.ID != h.g.ControlServiceID || s.Service.Spec.EndpointSpec == nil || s.Service.Spec.TaskTemplate.ContainerSpec == nil || s.Service.Spec.TaskTemplate.ContainerSpec.Image != h.g.CandidateReference {
+		return ""
+	}
+	declared, mode := false, swarm.PortConfigPublishModeHost
+	for _, p := range s.Service.Spec.EndpointSpec.Ports {
+		if uint64(p.PublishedPort) == port && string(p.Protocol) == "tcp" {
+			declared, mode = true, p.PublishMode
+		}
+	}
+	if !declared || mode != swarm.PortConfigPublishModeHost {
+		// The routing mesh serves addresses that Docker does not report.
+		return ""
+	}
+	tasks, e := h.cli.TaskList(ctx, client.TaskListOptions{Filters: client.Filters{}.Add("service", h.g.ControlServiceID).Add("desired-state", "running")})
+	if e != nil {
+		return ""
+	}
+	for _, t := range tasks.Items {
+		if t.ServiceID != h.g.ControlServiceID || t.Status.State != swarm.TaskStateRunning || t.Status.ContainerStatus == nil {
+			continue
+		}
+		c, e := h.cli.ContainerInspect(ctx, t.Status.ContainerStatus.ContainerID, client.ContainerInspectOptions{})
+		if e != nil || c.Container.State == nil || !c.Container.State.Running || c.Container.Image != h.g.CandidateConfig {
+			continue
+		}
+		if c.Container.NetworkSettings == nil {
+			continue
+		}
+		for target, bindings := range c.Container.NetworkSettings.Ports {
+			for _, b := range bindings {
+				// The wildcard address holds the port for every address of its family.
+				address := b.HostIP == origin || b.HostIP.IsUnspecified() && b.HostIP.Is4() == origin.Is4()
+				if target.Proto() == "tcp" && address && b.HostPort == strconv.FormatUint(port, 10) {
+					return c.Container.ID
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // EnableHostLanes fixes the upstream at startup. The authenticated read-only
 // preflight checks the actual bound service port before the controller starts.
 func (a *LabAgent) EnableHostLanes(origin string) error {
@@ -169,25 +273,8 @@ func (a *LabAgent) EnableHostLanes(origin string) error {
 	}
 	u, _ := url.Parse(base)
 	port, _ := strconv.ParseUint(u.Port(), 10, 32)
-	a.hostLanes = newHostLaneServer(base, h.g, h.native.key, h.collector, func(ctx context.Context) bool {
-		if !h.dedicatedHost() {
-			return false
-		}
-		info, e := h.cli.Info(ctx, client.InfoOptions{})
-		if e != nil || info.Info.ID != h.g.EngineID {
-			return false
-		}
-		s, e := h.cli.ServiceInspect(ctx, h.g.ControlServiceID, client.ServiceInspectOptions{})
-		if e != nil || s.Service.ID != h.g.ControlServiceID || s.Service.Spec.EndpointSpec == nil || s.Service.Spec.TaskTemplate.ContainerSpec == nil || s.Service.Spec.TaskTemplate.ContainerSpec.Image != h.g.CandidateReference {
-			return false
-		}
-		for _, p := range s.Service.Spec.EndpointSpec.Ports {
-			if uint64(p.PublishedPort) == port && string(p.Protocol) == "tcp" {
-				return true
-			}
-		}
-		return false
-	})
+	a.hostLanes = newHostLaneServer(base, h.g, h.native.key, h.collector, func(ctx context.Context) string { return h.laneBound(ctx, u.Hostname(), port) })
+	a.hostLanes.fenced.Store(h.recovery)
 	return nil
 }
 
@@ -214,15 +301,51 @@ func (a *LabAgent) serveHostLane(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(req.TimeoutNS))
 	defer cancel()
-	if req.Operation == "version" && req.SlotNS == 0 && !h.bound(ctx) {
+	if req.Operation == "version" && req.SlotNS == 0 && h.bound(ctx) == "" {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	secret := r.Header.Get("X-Genesis-Lane-Credential")
 	isApp := req.App != ""
-	if isApp != (len(r.Header.Values("X-Genesis-Lane-Credential")) == 1) || isApp && (len(secret) < 32 || len(secret) > 256) {
+	if isApp != (len(r.Header.Values("X-Genesis-Lane-Credential")) == 1) || isApp && (len(secret) < 32 || len(secret) > 4096) {
 		w.WriteHeader(http.StatusForbidden)
 		return
+	}
+	release := func() {}
+	if req.Operation == "scale" {
+		// Taken before the check, so a fence that follows waits for this request.
+		select {
+		case h.mutating <- struct{}{}:
+			release = sync.OnceFunc(func() { <-h.mutating })
+			defer release()
+		case <-ctx.Done():
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if h.fenced.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	client, dialled := h.client, time.Duration(0)
+	if isApp {
+		conn, spent, err := h.dial(ctx)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer conn.Close()
+		dialled = spent
+		// The request can use this connection only, and only once.
+		var used atomic.Bool
+		transport := h.transport.Clone()
+		transport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			if used.Swap(true) {
+				return nil, errHostLaneInvalid
+			}
+			return conn, nil
+		}
+		client = &http.Client{Transport: transport, Timeout: h.client.Timeout, CheckRedirect: h.client.CheckRedirect}
 	}
 	method, path := http.MethodGet, "/api/v1/"+req.Operation
 	var body []byte
@@ -244,7 +367,7 @@ func (a *LabAgent) serveHostLane(w http.ResponseWriter, r *http.Request) {
 		up.Header.Set("Content-Type", "application/json")
 		up.Header.Set("If-Match", req.Match)
 	}
-	response, err := h.client.Do(up)
+	response, err := client.Do(up)
 	if err != nil {
 		if ctx.Err() == nil && !temporaryHTTPFailure(err) {
 			w.WriteHeader(http.StatusUnprocessableEntity)
@@ -255,7 +378,8 @@ func (a *LabAgent) serveHostLane(w http.ResponseWriter, r *http.Request) {
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 65537))
-	latency := int64(time.Since(start))
+	latency := int64(dialled + time.Since(start))
+	release() // a slow reader of the reply does not hold up a takeover
 	if err != nil && temporaryHTTPFailure(err) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -270,11 +394,79 @@ func (a *LabAgent) serveHostLane(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		return
 	}
+	responseBody, err = laneBody(req.Operation, req.App, response.StatusCode, responseBody)
+	if err != nil {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		return
+	}
 	receipt := HostLaneReceipt{Run: h.g.RunID, Scope: nativeScope(h.g), Collector: h.collector, Nonce: req.Nonce, Operation: req.Operation, App: req.App, SlotNS: req.SlotNS, LatencyNS: latency, HTTP: response.StatusCode, Tag: tag, Body: hashLab(responseBody)}
 	receipt.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(h.key, receipt.canonical()))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(hostLaneEnvelope{receipt, responseBody, etag})
+}
+
+var (
+	laneStates     = []string{"pending", "ready", "reconciling", "running", "stopped", "degraded", "failed", "deleting"}
+	laneCodes      = []string{"", "shutting_down", "database_unavailable", "docker_unavailable", "swarm_unavailable", "ingress_network_unavailable"}
+	laneComponents = []string{"ready", "not_checked", "not_required", "unavailable"}
+)
+
+// laneBody rebuilds a response from the fields that the controller checks, each
+// in its own format. An unexpected body does not leave the agent; other statuses
+// carry no body.
+func laneBody(operation, app string, code int, body []byte) ([]byte, error) {
+	var typed any
+	valid := true
+	image := func(s string) bool { return pinnedImage.MatchString(s) }
+	switch {
+	case operation == "read" && code == 200:
+		var a replayApp
+		valid = selected(body, &a) == nil && uuidText.MatchString(a.ID) && uuidText.MatchString(a.ProjectID) && a.Name == app && image(a.Image) && (a.ObservedImage == "" || image(a.ObservedImage))
+		valid = valid && slices.Contains(laneStates, a.ObservedState) && (a.DesiredRunState == "running" || a.DesiredRunState == "stopped")
+		typed = a
+	case operation == "scale" && code == 202:
+		var a struct {
+			Operation  string `json:"operation"`
+			Resource   string `json:"resource"`
+			Status     string `json:"status"`
+			Generation int64  `json:"generation"`
+		}
+		valid = strict(body, &a) == nil && a.Operation == "scale" && a.Resource == app && a.Status == "accepted"
+		typed = a
+	case operation == string(LiveProbe) && code == 200:
+		var a liveWire
+		valid = strict(body, &a) == nil && a.Status == "live"
+		typed = a
+	case operation == string(VersionProbe) && code == 200:
+		var a ExpectedBuild
+		valid = strict(body, &a) == nil && buildVersion.MatchString(a.Version) && revision.MatchString(a.Commit)
+		if _, err := time.Parse(time.RFC3339, a.BuildDate); err != nil {
+			valid = false
+		}
+		typed = a
+	case operation == string(ReadyProbe) && (code == 200 || code == 503):
+		var a readyWire
+		var c componentsWire
+		if strict(body, &a) != nil || strict(a.Components, &c) != nil {
+			if code == 503 {
+				return nil, nil // a proxy or a stopping process; the status counts
+			}
+			return nil, errHostLaneInvalid
+		}
+		valid = (a.Status == "ready" || a.Status == "not_ready") && slices.Contains(laneCodes, a.Code)
+		for _, v := range []string{c.Database, c.Docker, c.Swarm, c.Ingress} {
+			valid = valid && slices.Contains(laneComponents, v)
+		}
+		a.Components, _ = json.Marshal(c)
+		typed = a
+	default:
+		return nil, nil
+	}
+	if !valid {
+		return nil, errHostLaneInvalid
+	}
+	return json.Marshal(typed)
 }
 
 type hostLaneClient struct {

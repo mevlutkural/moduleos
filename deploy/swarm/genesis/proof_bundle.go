@@ -108,6 +108,7 @@ type AssuranceProof struct {
 	CI               ProofAsset       `json:"ci"`
 	Govulncheck      ProofAsset       `json:"govulncheck"`
 	GovulnExecution  ProofAsset       `json:"govuln_execution"`
+	GovulncheckARM64 *GovulnCapture   `json:"govulncheck_arm64,omitempty"` // the fields above are for linux/amd64
 	Gitleaks         ProofAsset       `json:"gitleaks"`
 	SourceSBOM       ProofAsset       `json:"source_sbom"`
 	Notices          ProofAsset       `json:"notices"`
@@ -466,7 +467,7 @@ func VerifyCandidateBundle(path, trustPath string, g LabGuard, build ExpectedBui
 			if verifyNativeProof(env, key, s) == nil && !nativeSeen[platform] {
 				if platform == g.Platform {
 					var n NativeSmokeProof
-					if verifyProofEnvelope(env, key, &n) != nil {
+					if verifyProofEnvelope(env, key, &n) != nil || n.Machine != g.NativeHost.Machine {
 						return VerifiedCandidate{}, proofError()
 					}
 					result.Configuration = n.Observation.Configuration

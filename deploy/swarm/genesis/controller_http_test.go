@@ -383,6 +383,8 @@ func TestSSEShippedNonretryableErrorAndTruncatedLineStayFailuresWithSafeCategori
 		{"event: error\ndata: " + payload[:len(payload)-6], "trailing_line_invalid"},
 		{"event: error\ndata: {\n\n", "dependency_event_invalid"},
 		{"event: er", "trailing_line_invalid"},
+		{"event: log\n", "event_incomplete"},
+		{"event: log\ndata: {\"stream\":\"stdout\",\"message\":\"x\"}\n", "event_incomplete"},
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")

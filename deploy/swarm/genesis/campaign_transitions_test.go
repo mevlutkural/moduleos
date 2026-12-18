@@ -763,3 +763,20 @@ func TestProbeCapturePrecedesEvidenceObserverSideEffects(t *testing.T) {
 		t.Fatal("evidence observer retroactively tagged an earlier observation", rows)
 	}
 }
+
+func TestFailedMaintenanceKeepsMutationsFrozen(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		b := &campaignRuntime{http: &httpController{}}
+		c := &campaignNativeCase{b: b, id: Restore, lease: testDigest("lease"), emit: func(CampaignEvent) error { return nil }}
+		resume, err := b.pauseIntent(context.Background(), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.committed, c.recovered = committed, committed
+		resume()
+		_, open := b.acquireIntent(context.Background())
+		if open != committed {
+			t.Error("mutation lane after a fault", "committed", committed, "open", open)
+		}
+	}
+}

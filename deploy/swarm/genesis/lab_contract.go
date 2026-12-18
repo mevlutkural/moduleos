@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -123,10 +124,15 @@ type LabRequest struct {
 	Generation  int64     `json:"generation,omitempty"`
 	Replicas    int       `json:"replicas,omitempty"`
 	Image       string    `json:"image,omitempty"` // a or b, never a caller-supplied reference
+	// The control process that a signal is meant for. Swarm may replace it first.
+	Process string `json:"process,omitempty"`
 }
 
 func (r LabRequest) validate(run string) bool {
 	if r.Schema != LabVersion || r.RunID != run || !labRun.MatchString(run) || !labSession.MatchString(r.Session) || r.Sequence == 0 || r.Sequence > 200000 {
+		return false
+	}
+	if signal := r.Action == LabControlKill || r.Action == LabControlTerm; signal != digest.MatchString(r.Process) || !signal && r.Process != "" {
 		return false
 	}
 	switch r.Action {
@@ -171,6 +177,7 @@ type LabObservation struct {
 	Running           int                `json:"running"`
 	Absent            bool               `json:"absent"`
 	Spec              string             `json:"spec,omitempty"`
+	Environment       string             `json:"environment,omitempty"`
 	Mount             string             `json:"mount,omitempty"`
 	Marker            string             `json:"marker,omitempty"`
 	MarkerBytes       int                `json:"marker_bytes"`
@@ -257,13 +264,23 @@ func validLabObservation(o LabObservation) bool {
 	if o.Platform != "" && o.Platform != LinuxAMD64 && o.Platform != LinuxARM64 {
 		return false
 	}
-	for _, d := range []string{o.Configuration, o.Engine, o.ControlTask, o.ControlContainer, o.ControlProcess, o.Boot, o.ControlImage, o.CandidateManifest, o.Service, o.Task, o.Container, o.Image, o.Spec, o.Mount, o.Marker} {
+	for _, d := range []string{o.Configuration, o.Engine, o.ControlTask, o.ControlContainer, o.ControlProcess, o.Boot, o.ControlImage, o.CandidateManifest, o.Service, o.Task, o.Container, o.Image, o.Spec, o.Environment, o.Mount, o.Marker} {
 		if d != "" && !digest.MatchString(d) {
 			return false
 		}
 	}
 	return (o.Source == "" || revision.MatchString(o.Source)) && o.Generation >= 0 && o.Desired >= 0 && o.Desired <= 2 && o.Running >= 0 && o.Running <= 2 && o.MarkerBytes >= 0 && o.MarkerBytes <= 256 && o.SSEGlobal >= 0 && o.SSEGlobal <= 64 && o.SSEPerApp >= 0 && o.SSEPerApp <= 64
 }
+
+// environmentProof hashes an application's environment in any order. It lets the
+// verifier compare values that the public API redacts.
+func environmentProof(env []string) string {
+	sorted := append([]string{}, env...)
+	sort.Strings(sorted)
+	data, _ := json.Marshal(sorted)
+	return hashLab(data)
+}
+
 func encodeLabEnvelope(key string, r LabReceipt) labEnvelope {
 	data, _ := json.Marshal(r)
 	return labEnvelope{r, labMAC(key, data)}

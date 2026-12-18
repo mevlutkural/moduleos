@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -148,7 +149,11 @@ func recoverRun(ctx context.Context, o genesis.RecoveryOptions, evidence, guard,
 	if o.RotateKey, err = genesis.CredentialFile(rotationKey); err != nil {
 		return refuse()
 	}
-	input, _, err := genesis.OpenEvidence(evidence)
+	input, err := genesis.OpenRecoveryEvidence(evidence)
+	if errors.Is(err, genesis.ErrEvidenceHeld) {
+		fmt.Fprintln(diagnostic, "controller_still_running")
+		return 2
+	}
 	if err != nil {
 		return refuse()
 	}
@@ -168,6 +173,8 @@ func recoverRun(ctx context.Context, o genesis.RecoveryOptions, evidence, guard,
 }
 
 type durableCampaignFile struct{ f *os.File }
+
+func (w durableCampaignFile) EvidenceID() string { return genesis.EvidenceID(w.f) }
 
 func (w durableCampaignFile) CampaignReader() (io.ReadSeeker, error) {
 	if e := w.f.Sync(); e != nil {
@@ -265,7 +272,7 @@ func runFull(ctx context.Context, o genesis.ControllerOptions, platform, key str
 		}
 		return preflightStatus(r)
 	}
-	if output == "" {
+	if output == "" || filepath.Base(output) == "progress.json" { // the name of the progress file
 		return refuse()
 	}
 	f, err := os.OpenFile(output, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
@@ -274,6 +281,11 @@ func runFull(ctx context.Context, o genesis.ControllerOptions, platform, key str
 		return 2
 	}
 	if f.Chmod(0600) != nil {
+		f.Close()
+		fmt.Fprintln(diagnostic, "controller_output_failed")
+		return 1
+	}
+	if genesis.LockEvidence(f) != nil {
 		f.Close()
 		fmt.Fprintln(diagnostic, "controller_output_failed")
 		return 1

@@ -258,7 +258,12 @@ func newLabEngineFixture(t *testing.T, g LabGuard) (*labHost, *labEngineFixture)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cli.Close() })
-	return &labHost{g: g, cli: cli, services: map[string]string{}, boot: func() (string, error) { return fixtureUUID, nil }}, f
+	h := &labHost{g: g, cli: cli, services: map[string]string{}, boot: func() (string, error) { return fixtureUUID, nil }}
+	if g.NativeHost == nil {
+		h.g.NativeHost = &LabHostGuard{Name: "moduleos-genesis-lab", Machine: testDigest("machine")}
+		h.nativeHost = func() bool { return true }
+	}
+	return h, f
 }
 func TestLabHostRealClientIdentityAndPhysicalApplication(t *testing.T) {
 	for _, mode := range []string{"", "engine", "platform", "candidate", "revision", "owner", "image", "overlap", "stale_env", "stale_template"} {
@@ -311,6 +316,85 @@ func TestLabHostAbsenceIsDefiniteAndOwnerScoped(t *testing.T) {
 		t.Fatal("unknown incarnation accepted as absent")
 	}
 }
+
+// The service may exist although its creation was never confirmed. Its token was
+// durable before the request, so cleanup can still prove and remove it.
+func TestLabHostForeignRemovalAfterLostCreation(t *testing.T) {
+	for _, lost := range []string{"response", "inspection", "never_created", "replaced", "changed"} {
+		for _, recovery := range []bool{false, true} {
+			t.Run(fmt.Sprint(lost, recovery), func(t *testing.T) {
+				g := testLabGuard(t)
+				host, f := newLabEngineFixture(t, g)
+				fail := func(w http.ResponseWriter) bool {
+					w.WriteHeader(500)
+					io.WriteString(w, `{"message":"lost"}`)
+					return true
+				}
+				created := false
+				f.extra = func(w http.ResponseWriter, r *http.Request, p string) bool {
+					if p == "/services/create" {
+						created = true
+						if lost == "inspection" {
+							return false
+						}
+						if lost != "never_created" {
+							_ = json.NewDecoder(r.Body).Decode(&f.foreign)
+						}
+						return fail(w)
+					}
+					return created && lost == "inspection" && p == "/services/"+labForeignService && fail(w)
+				}
+				r := LabRequest{Action: LabForeignCreate, Application: g.RunID + "-foreign"}
+				if _, reason := host.perform(context.Background(), r); reason != "transport" {
+					t.Fatal("creation fixture", reason)
+				}
+				f.mu.Lock()
+				f.extra = nil
+				if lost == "changed" {
+					f.foreign["Mode"] = map[string]any{"Replicated": map[string]any{"Replicas": 2}}
+				}
+				if lost == "replaced" {
+					f.foreign["Labels"] = map[string]string{"io.moduleos.genesis.run": g.RunID}
+				}
+				f.mu.Unlock()
+				host.recovery = recovery
+				r.Action = LabForeignInspect
+				if _, reason := host.perform(context.Background(), r); reason != "scope_invalid" {
+					t.Fatal("unconfirmed service used as evidence", reason)
+				}
+				r.Action = LabForeignRemove
+				o, reason := host.perform(context.Background(), r)
+				if lost == "never_created" {
+					// The request may still be in progress inside Docker.
+					if reason != "not_converged" {
+						t.Fatal("absence claimed while the create may finish", reason)
+					}
+					old := time.Now().Add(-2 * foreignCreateGrace)
+					if err := os.Chtimes(filepath.Join(g.StateDir, "foreign.json"), old, old); err != nil {
+						t.Fatal(err)
+					}
+					o, reason = host.perform(context.Background(), r)
+				}
+				if lost == "replaced" || lost == "changed" {
+					if reason != "owner_mismatch" || f.removed != 0 {
+						t.Fatal("service of someone else removed", reason)
+					}
+					return
+				}
+				if lost != "never_created" {
+					if reason != "not_converged" || f.removed != 1 {
+						t.Fatal("created service left behind", reason)
+					}
+					o, reason = host.perform(context.Background(), r)
+				}
+				if reason != "ok" || !o.Absent {
+					t.Fatal("absence not proven", reason)
+				}
+			})
+		}
+	}
+}
+
 func TestLabHostForeignCreatePreserveAndImmutableRemoval(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprint(changed), func(t *testing.T) {
@@ -424,12 +508,21 @@ func TestLabControlSignalsAreDedicatedScopedSingleUseAndWitnessed(t *testing.T) 
 			g := testLabGuard(t)
 			g.NativeHost = &LabHostGuard{Name: "moduleos-genesis-lab", Machine: testDigest("machine")}
 			h, f := newLabEngineFixture(t, g)
+			identity, reason := h.identity(context.Background())
+			if reason != "ok" {
+				t.Fatal(reason)
+			}
+			process := identity.ControlProcess
 			h.nativeHost = func() bool { return false }
-			if _, reason := h.perform(context.Background(), LabRequest{Action: action}); reason != "guard_invalid" || f.mutations != 0 {
+			if _, reason := h.perform(context.Background(), LabRequest{Action: action, Process: process}); reason != "guard_invalid" || f.mutations != 0 {
 				t.Fatal("wrong host signalled")
 			}
 			h.nativeHost = func() bool { return true }
-			o, reason := h.perform(context.Background(), LabRequest{Action: action})
+			// A replacement gets no signal, and the single attempt stays unused.
+			if _, reason := h.perform(context.Background(), LabRequest{Action: action, Process: testDigest("replaced")}); reason != "owner_mismatch" || f.mutations != 0 {
+				t.Fatal("replacement process signalled", reason)
+			}
+			o, reason := h.perform(context.Background(), LabRequest{Action: action, Process: process})
 			want := 137
 			if action == LabControlTerm {
 				want = 0
@@ -440,7 +533,7 @@ func TestLabControlSignalsAreDedicatedScopedSingleUseAndWitnessed(t *testing.T) 
 			f.mu.Lock()
 			f.stopped = false
 			f.mu.Unlock()
-			if _, reason := h.perform(context.Background(), LabRequest{Action: action}); reason != "scope_invalid" || f.mutations != 1 {
+			if _, reason := h.perform(context.Background(), LabRequest{Action: action, Process: process}); reason != "scope_invalid" || f.mutations != 1 {
 				t.Fatal("duplicate signal accepted")
 			}
 		})
@@ -448,7 +541,7 @@ func TestLabControlSignalsAreDedicatedScopedSingleUseAndWitnessed(t *testing.T) 
 }
 
 func TestLabResourcesBindProcessAndFrozenVolumeBeforeReading(t *testing.T) {
-	for _, mode := range []string{"", "volume_reuse", "pid_reuse"} {
+	for _, mode := range []string{"", "volume_reuse", "pid_reuse", "outgoing_oom", "outgoing_removed"} {
 		t.Run(mode, func(t *testing.T) {
 			g := testLabGuard(t)
 			root, _ := filepath.EvalSymlinks("/tmp")
@@ -465,8 +558,31 @@ func TestLabResourcesBindProcessAndFrozenVolumeBeforeReading(t *testing.T) {
 				reads++
 				return testCampaignResource(), nil
 			}
+			outgoing := strings.HasPrefix(mode, "outgoing_")
+			if outgoing {
+				old := strings.Repeat("d", 64)
+				f.extra = func(w http.ResponseWriter, _ *http.Request, p string) bool {
+					switch p {
+					case "/containers/json":
+						_ = json.NewEncoder(w).Encode([]any{map[string]string{"Id": old}, map[string]string{"Id": strings.Repeat("c", 64)}})
+					case "/containers/" + old + "/json":
+						if mode == "outgoing_removed" {
+							w.WriteHeader(404)
+							_, _ = io.WriteString(w, `{"message":"gone"}`)
+							return true
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"Id": old, "State": map[string]any{"OOMKilled": true}})
+					default:
+						return false
+					}
+					return true
+				}
+			}
 			o, reason := h.perform(context.Background(), LabRequest{Action: LabResources})
-			if mode == "" {
+			if mode == "" || outgoing {
+				if o.Resources != nil && o.Resources.OOMKilled != (mode == "outgoing_oom") {
+					t.Fatal("memory kill of an outgoing task not reported exactly")
+				}
 				if reason != "ok" || o.Resources == nil || o.Resources.Process != o.ControlProcess || reads != 1 {
 					t.Fatal("resource proof not bound", reason)
 				}
@@ -551,6 +667,46 @@ func TestLabResourcesOnUncommittedRestore(t *testing.T) {
 				}
 			} else if reason != "owner_mismatch" || reads != 0 {
 				t.Fatalf("unsafe mount was not refused: %s (%d reads)", reason, reads)
+			}
+		})
+	}
+}
+
+func TestHostLaneRequiresTheRunningContainerOnThePort(t *testing.T) {
+	for _, mode := range []string{"running", "stopped", "other_port", "other_family", "routing_mesh", "no_task", "undeclared"} {
+		t.Run(mode, func(t *testing.T) {
+			g, _, _ := nativeTestGuard(t)
+			h, f := newLabEngineFixture(t, g)
+			h.nativeHost = func() bool { return true }
+			id := strings.Repeat("c", 64)
+			f.controlSpec = &swarm.ServiceSpec{TaskTemplate: swarm.TaskSpec{ContainerSpec: &swarm.ContainerSpec{Image: g.CandidateReference}}, EndpointSpec: &swarm.EndpointSpec{}}
+			if mode != "undeclared" {
+				f.controlSpec.EndpointSpec.Ports = []swarm.PortConfig{{Protocol: "tcp", TargetPort: 8080, PublishedPort: 19090, PublishMode: swarm.PortConfigPublishModeHost}}
+			}
+			if mode == "routing_mesh" {
+				f.controlSpec.EndpointSpec.Ports[0].PublishMode = swarm.PortConfigPublishModeIngress
+			}
+			f.extra = func(w http.ResponseWriter, _ *http.Request, p string) bool {
+				switch p {
+				case "/tasks":
+					tasks := []any{}
+					if mode != "no_task" {
+						tasks = append(tasks, map[string]any{"ID": "task", "ServiceID": g.ControlServiceID, "Status": map[string]any{"State": "running", "ContainerStatus": map[string]any{"ContainerID": id}}})
+					}
+					_ = json.NewEncoder(w).Encode(tasks)
+				case "/containers/" + id + "/json":
+					port := "19090"
+					if mode == "other_port" {
+						port = "19091"
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "Image": g.CandidateConfig, "State": map[string]any{"Running": mode != "stopped"}, "NetworkSettings": map[string]any{"Ports": map[string]any{"8080/tcp": []any{map[string]string{"HostIp": "127.0.0.1", "HostPort": port}}}}})
+				default:
+					return false
+				}
+				return true
+			}
+			if got := h.laneBound(context.Background(), map[bool]string{true: "::1", false: "127.0.0.1"}[mode == "other_family"], 19090); (got == id) != (mode == "running") || got != "" && got != id {
+				t.Fatal(got)
 			}
 		})
 	}

@@ -21,6 +21,7 @@ type signedModelBackend struct {
 	sequence             uint64
 	previous             string
 	manifest             CampaignManifest
+	frames               func(CampaignEvent) error
 }
 
 func (b *signedModelBackend) witness(op WitnessOperation, c campaignChunk) WitnessReceipt {
@@ -48,6 +49,7 @@ func (b *signedModelBackend) attest(_ context.Context, op WitnessOperation, c ca
 	return b.witness(op, c), nil
 }
 func (b *signedModelBackend) streams(_ context.Context, emit func(CampaignEvent) error) func() bool {
+	b.frames = emit
 	for _, id := range []string{fixtureUUID, deploymentUUID} {
 		r := ControllerRow{Lane: StreamLane, Status: "stream_frames", Identity: id, Count: 1}
 		if emit(CampaignEvent{Type: "sample", Sample: &r}) != nil {
@@ -74,6 +76,12 @@ func (b *signedModelBackend) sample(ctx context.Context, j controllerJob) []Cont
 		p.Observation.ControlProcess = rows[0].Resources.Process
 		p.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(b.agentKey, canonicalLabReceipt(p)))
 		rows[0].ResourceReceipt = &p
+		for _, id := range []string{fixtureUUID, deploymentUUID} {
+			if b.frames != nil {
+				r := ControllerRow{Lane: StreamLane, Status: "stream_frames", Identity: id, Count: 1, MaintenanceCapturedNS: int64(b.clock.at.Sub(b.start))}
+				_ = b.frames(CampaignEvent{Type: "sample", Sample: &r})
+			}
+		}
 	}
 	return rows
 }

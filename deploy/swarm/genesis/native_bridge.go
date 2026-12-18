@@ -37,11 +37,10 @@ func (a *LabAgent) serveFault(w http.ResponseWriter, r *http.Request) {
 	ctx, stop := context.WithTimeout(r.Context(), 150*time.Second)
 	defer stop()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(155 * time.Second))
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if ctx.Err() != nil {
+	if lockReadState(ctx, &a.mu) != nil {
 		return
 	}
+	defer a.mu.Unlock()
 	receipt := h.native.execute(ctx, req)
 	_ = json.NewEncoder(w).Encode(receipt)
 }

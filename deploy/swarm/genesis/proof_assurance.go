@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"strings"
 	"time"
 )
@@ -34,14 +35,35 @@ func (f *proofFiles) assurance(a AssuranceProof, s CandidateProof, t ProofTrust,
 	if rawProofJSON(b, &ci) != nil || ci.HeadSHA != s.Source || ci.Conclusion != "success" || ci.Status != "completed" || ci.ID <= 0 || ci.Path != ".github/workflows/ci.yml" || ci.Repository.FullName != "mevlutkural/moduleos" {
 		return time.Time{}, proofError()
 	}
-	b, e = f.read(a.Govulncheck, 8<<20)
-	if e != nil || verifyGovulnJSON(b, a.ModuleAdvisories) != nil {
+	_, tree, e := f.scanSnapshot(s)
+	scans := govulnScans(a, issued)
+	if e != nil || len(scans) == 0 {
 		return time.Time{}, proofError()
 	}
-	b, e = f.read(a.GovulnExecution, 16384)
-	var execution GovulnExecution
-	_, tree, snapshotError := f.scanSnapshot(s)
-	if e != nil || snapshotError != nil || decodeLab(b, &execution) != nil || !validGovulnExecution(execution, s, a.Govulncheck, tree, issued, at) {
+	var scanned time.Time // the oldest scan decides the freshness
+	advisories := map[string]bool{}
+	for target, scan := range scans {
+		b, e = f.read(scan.Report, 8<<20)
+		if e != nil {
+			return time.Time{}, proofError()
+		}
+		modules, e := govulnModules(b)
+		if e != nil {
+			return time.Time{}, proofError()
+		}
+		maps.Copy(advisories, modules)
+		b, e = f.read(scan.Execution, 16384)
+		var execution GovulnExecution
+		if e != nil || decodeLab(b, &execution) != nil || execution.Target != target || !validGovulnExecution(execution, s, scan.Report, tree, issued, at) {
+			return time.Time{}, proofError()
+		}
+		finished, _ := time.Parse(time.RFC3339Nano, execution.FinishedUTC)
+		if scanned.IsZero() || finished.Before(scanned) {
+			scanned = finished
+		}
+	}
+	// An advisory may concern one platform only. The list discloses all of them.
+	if !disclosedExactly(advisories, a.ModuleAdvisories) {
 		return time.Time{}, proofError()
 	}
 	b, e = f.read(a.Gitleaks, 8<<20)
@@ -77,11 +99,12 @@ func (f *proofFiles) assurance(a AssuranceProof, s CandidateProof, t ProofTrust,
 	if e != nil || verifyProvenance(b, s, t) != nil {
 		return time.Time{}, proofError()
 	}
-	finished, _ := time.Parse(time.RFC3339Nano, execution.FinishedUTC)
-	return finished, nil
+	return scanned, nil
 }
 
-func verifyGovulnJSON(b []byte, disclosed []string) error {
+// govulnModules returns the module-only advisories of one complete report. Any
+// finding in a used package or symbol refuses the report.
+func govulnModules(b []byte) (map[string]bool, error) {
 	d := json.NewDecoder(bytes.NewReader(b))
 	modules := map[string]bool{}
 	config, scanned := false, false
@@ -95,16 +118,16 @@ func verifyGovulnJSON(b []byte, disclosed []string) error {
 			break
 		}
 		if e != nil || messages >= 20000 {
-			return proofError()
+			return nil, proofError()
 		}
 		messages++
 		var msg map[string]json.RawMessage
 		if rawProofJSON(raw, &msg) != nil || len(msg) != 1 {
-			return proofError()
+			return nil, proofError()
 		}
 		for kind, value := range msg {
 			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-				return proofError()
+				return nil, proofError()
 			}
 			switch kind {
 			case "config":
@@ -117,7 +140,7 @@ func verifyGovulnJSON(b []byte, disclosed []string) error {
 					GoVersion      string `json:"go_version"`
 				}
 				if config || rawProofJSON(value, &c) != nil || c.Protocol != "v1.0.0" || c.Mode != "source" || c.ScannerName != "govulncheck" || c.ScannerVersion != "v1.1.4" || c.ScanLevel != "symbol" || c.GoVersion == "" {
-					return proofError()
+					return nil, proofError()
 				}
 				config = true
 				goVersion = c.GoVersion
@@ -126,10 +149,10 @@ func verifyGovulnJSON(b []byte, disclosed []string) error {
 					Message string `json:"message"`
 				}
 				if rawProofJSON(value, &p) != nil {
-					return proofError()
+					return nil, proofError()
 				}
 				if !config || !sbomSeen {
-					return proofError()
+					return nil, proofError()
 				}
 				if p.Message == "Checking the code against the vulnerabilities..." {
 					scanned = true
@@ -143,7 +166,7 @@ func verifyGovulnJSON(b []byte, disclosed []string) error {
 					} `json:"modules"`
 				}
 				if !config || sbomSeen || rawProofJSON(value, &sbom) != nil || sbom.GoVersion != goVersion || len(sbom.Modules) == 0 || len(sbom.Modules) > 2048 {
-					return proofError()
+					return nil, proofError()
 				}
 				root := false
 				for _, module := range sbom.Modules {
@@ -152,24 +175,24 @@ func verifyGovulnJSON(b []byte, disclosed []string) error {
 					}
 				}
 				if !root {
-					return proofError()
+					return nil, proofError()
 				}
 				roots := map[string]bool{}
 				for _, path := range sbom.Roots {
 					if roots[path] || !strings.HasPrefix(path, "github.com/mevlutkural/moduleos/") {
-						return proofError()
+						return nil, proofError()
 					}
 					roots[path] = true
 				}
 				for _, path := range requiredGovulnRoots() {
 					if !roots[path] {
-						return proofError()
+						return nil, proofError()
 					}
 				}
 				sbomSeen = true
 			case "finding":
 				if !scanned {
-					return proofError()
+					return nil, proofError()
 				}
 				var finding struct {
 					OSV   string `json:"osv"`
@@ -180,35 +203,39 @@ func verifyGovulnJSON(b []byte, disclosed []string) error {
 					} `json:"trace"`
 				}
 				if rawProofJSON(value, &finding) != nil || !strings.HasPrefix(finding.OSV, "GO-") || len(finding.Trace) == 0 {
-					return proofError()
+					return nil, proofError()
 				}
 				for _, frame := range finding.Trace {
 					if frame.Function != "" || frame.Package != "" {
-						return proofError()
+						return nil, proofError()
 					}
 				}
 				modules[finding.OSV] = true
 			case "osv": // advisory metadata is signed raw evidence; findings determine reachability
 				var osv map[string]json.RawMessage
 				if rawProofJSON(value, &osv) != nil || len(osv) == 0 {
-					return proofError()
+					return nil, proofError()
 				}
 			default:
-				return proofError()
+				return nil, proofError()
 			}
 		}
 	}
-	if !config || !scanned || !sbomSeen || len(modules) != len(disclosed) {
-		return proofError()
+	if !config || !scanned || !sbomSeen {
+		return nil, proofError()
 	}
+	return modules, nil
+}
+
+func disclosedExactly(modules map[string]bool, disclosed []string) bool {
 	seen := map[string]bool{}
 	for _, id := range disclosed {
 		if !modules[id] || seen[id] {
-			return proofError()
+			return false
 		}
 		seen[id] = true
 	}
-	return nil
+	return len(seen) == len(modules)
 }
 
 func verifyTrivyJSON(b []byte, p CandidatePlatform) error {

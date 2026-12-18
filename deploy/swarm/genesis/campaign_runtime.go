@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/mevlutkural/moduleos/deploy/swarm/operations"
 	"io"
@@ -95,6 +96,10 @@ func (b *campaignRuntime) preflight(ctx context.Context) CampaignReadiness {
 	if !i.Guard.NativeHost.valid() {
 		r.MissingInputs = append(r.MissingInputs, "dedicated_native_host_identity")
 	}
+	if i.Guard.SSEPerApp < 2 || i.Guard.SSEGlobal < 4 {
+		// Shutdown holds two streams of one application beside the two consumers.
+		r.MissingInputs = append(r.MissingInputs, "sse_limits_for_shutdown")
+	}
 	if i.Guard.NativeHost == nil || i.Guard.NativeHost.DataVolume == "" {
 		r.MissingInputs = append(r.MissingInputs, "frozen_control_volume_identity")
 	}
@@ -143,7 +148,7 @@ func (b *campaignRuntime) preflight(ctx context.Context) CampaignReadiness {
 	if _, e := ObserverBase(i.WitnessBase); e != nil || len(i.WitnessKey.value) < 32 || i.WitnessKey.value == i.LabKey.value || i.WitnessKey.value == b.o.Credential.value {
 		r.MissingInputs = append(r.MissingInputs, "independent_witness_origin_and_credential")
 	}
-	if i.Guard.Faults == nil || len(i.RotationKey.value) < 32 || i.RotationKey.value == b.o.Credential.value || hashLab([]byte(i.RotationKey.value)) != i.Guard.Faults.RotationFingerprint {
+	if i.Guard.Faults == nil || len(i.RotationKey.value) < 32 || i.RotationKey.value == b.o.Credential.value || i.RotationKey.value == i.LabKey.value || i.RotationKey.value == i.WitnessKey.value || hashLab([]byte(i.RotationKey.value)) != i.Guard.Faults.RotationFingerprint {
 		r.MissingInputs = append(r.MissingInputs, "separate_frozen_rotation_credential")
 	}
 	// Real, read-only challenges: no fixture setup, mutation or collection
@@ -716,8 +721,14 @@ func (b *campaignRuntime) pauseStreams() bool {
 	b.streamDone = nil
 	return ok
 }
-func (b *campaignRuntime) cleanup(ctx context.Context, emit func(CampaignEvent) error) error {
+func (b *campaignRuntime) cleanup(ctx context.Context, record func(CampaignEvent) error) error {
 	if b.live == nil {
+		return nil
+	}
+	// The sink keeps a failed write, so such a run can never pass. A full disk
+	// must not also stop the removal of resources that this run owns.
+	emit := func(e CampaignEvent) error {
+		_ = record(e)
 		return nil
 	}
 	if !b.pauseStreams() {
@@ -731,19 +742,7 @@ func (b *campaignRuntime) cleanup(ctx context.Context, emit func(CampaignEvent) 
 	// Scenario observers are deliberately detached at each case boundary.
 	// Cleanup must collect its own actual deletion/404/absence observations;
 	// otherwise a final cleanup summary could not be verified offline.
-	b.http.setObserver(func(method, path string, body []byte, tag, key, auth string, r apiResponse) error {
-		if r.code == 0 {
-			return nil
-		}
-		p, e := observeAPI(b.o.Campaign.Guard.RunID, method, path, body, tag, key, auth, r)
-		if e != nil {
-			return e
-		}
-		if p == nil {
-			return nil
-		}
-		return emit(CampaignEvent{Type: "api", API: p})
-	})
+	b.http.setObserver(b.recordAPI(emit))
 	defer b.http.setObserver(nil)
 	b.lab.setObserver(func(p LabReceipt) error { return emit(CampaignEvent{Type: "lab", Lab: &p}) })
 	defer b.lab.setObserver(nil)
@@ -796,7 +795,9 @@ func (b *campaignRuntime) cleanup(ctx context.Context, emit func(CampaignEvent) 
 		// scoped investigation rather than inventing ownership to remove them.
 		failed = true
 	}
-	if b.live.markerPrepared && b.live.marker.ID != "" {
+	if _, exists := b.live.owned[b.live.marker.Name]; exists && b.live.markerPrepared {
+		failed = true // an application that may still exist keeps its data
+	} else if b.live.markerPrepared && b.live.marker.ID != "" {
 		r, err := b.lab.Do(ctx, LabRequest{Action: LabMarkerCleanup, Application: b.live.marker.Name, AppID: b.live.marker.ID, Generation: max(1, b.live.marker.DesiredGeneration), Replicas: 1, Image: "a"})
 		if err != nil || !r.Observation.Absent {
 			failed = true
@@ -804,7 +805,7 @@ func (b *campaignRuntime) cleanup(ctx context.Context, emit func(CampaignEvent) 
 			b.live.markerPrepared = false
 		}
 	}
-	if failed {
+	if len(b.live.owned) != 0 || b.live.markerPrepared {
 		return liveInvalid("collector")
 	}
 	projects := make([]string, 0, len(b.live.projects))
@@ -836,10 +837,93 @@ func (b *campaignRuntime) cleanup(ctx context.Context, emit func(CampaignEvent) 
 		}
 		delete(b.live.projects, slug)
 	}
+	if failed {
+		return liveInvalid("collector") // an earlier step, such as the native finalization
+	}
 	return nil
 }
-func (b *campaignRuntime) evaluate(context.Context) error {
+func (b *campaignRuntime) evaluate(ctx context.Context) error {
+	// The last observations belong to the evidence like those before them.
+	if b.http != nil && b.streamEmit != nil {
+		b.http.setObserver(b.recordAPI(b.streamEmit))
+		defer b.http.setObserver(nil)
+	}
+	if err := b.scalesConverged(ctx); err != nil {
+		return err
+	}
 	return b.metrics.evaluate()
+}
+
+// scalesConverged observes every scale that is still open, within the deadline
+// of its own acknowledgement. The end of the collection and a mutation freeze
+// wait for it, so neither can extend or hide that deadline.
+func (b *campaignRuntime) scalesConverged(ctx context.Context) error {
+	if b.http == nil {
+		return nil
+	}
+	// At the same time: each scale has its own deadline.
+	results := make([]error, len(b.http.apps))
+	var wg sync.WaitGroup
+	for i, owned := range b.http.apps {
+		wg.Go(func() { results[i] = b.scaleConverged(ctx, owned) })
+	}
+	wg.Wait()
+	for _, err := range results {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *campaignRuntime) scaleConverged(ctx context.Context, owned *controllerApp) error {
+	if lockReadState(ctx, &owned.mutationMu) != nil {
+		return errors.New("campaign_scale_convergence_failed")
+	}
+	defer owned.mutationMu.Unlock()
+	owned.mu.Lock()
+	app, changed, uncertain := owned.app, owned.changed, owned.uncertain
+	owned.mu.Unlock()
+	if uncertain {
+		return errors.New("campaign_scale_unknown")
+	}
+	if changed.IsZero() {
+		return nil
+	}
+	ctx, stop := context.WithDeadline(ctx, changed.Add(scaleDeadline))
+	defer stop()
+	err := pollReplay(ctx, 500*time.Millisecond, func() (bool, error) {
+		now, _, err := b.http.app(ctx, app.Name)
+		if err != nil {
+			return false, nil // the deadline bounds the retries
+		}
+		if !(&controllerApp{app: app}).matches(now) {
+			return false, errors.New("identity_mismatch")
+		}
+		return now.ObservedGeneration == now.DesiredGeneration && now.ObservedState == "running" && imageDigest(now.ObservedImage) == imageDigest(b.o.FixtureImage), nil
+	})
+	if err != nil || readSlotError(ctx) != nil {
+		return errors.New("campaign_scale_convergence_failed")
+	}
+	owned.mu.Lock()
+	owned.changed = time.Time{}
+	owned.mu.Unlock()
+	return nil
+}
+
+func (b *campaignRuntime) scalesOpen() bool {
+	if b.http == nil {
+		return false
+	}
+	for _, owned := range b.http.apps {
+		owned.mu.Lock()
+		open := !owned.changed.IsZero()
+		owned.mu.Unlock()
+		if open {
+			return true
+		}
+	}
+	return false
 }
 func (b *campaignRuntime) observe(e CampaignEvent) {
 	b.metrics.observe(e)

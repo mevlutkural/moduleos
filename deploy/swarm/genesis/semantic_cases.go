@@ -507,7 +507,12 @@ func (f caseFacts) streams(shutdown bool) error {
 		case "rejected":
 			n := 0
 			slow := false
-			for _, v := range active {
+			held := 0
+			for id, v := range active {
+				if ended[id] == "eof" {
+					continue // the server ended it, so it holds no slot
+				}
+				held++
 				if v.App == p.App {
 					n++
 					slow = slow || v.Reason == "slow"
@@ -522,7 +527,7 @@ func (f caseFacts) streams(shutdown bool) error {
 					slowLimit = true
 					slowApp = p.App
 				}
-			} else if len(active) == f.g.SSEGlobal && n < f.g.SSEPerApp {
+			} else if held == f.g.SSEGlobal && n < f.g.SSEPerApp {
 				globalLimit = true
 				globalSpare = p.App
 			} else if freed > 0 && e.ElapsedNS-freed <= int64(30*time.Second) {
@@ -553,13 +558,14 @@ func (f caseFacts) streams(shutdown bool) error {
 			if !ok || stream.App != p.App {
 				return f.err("sse_close")
 			}
-			if !appReuse && p.App == appPressure {
+			held := ended[p.Stream] != "eof"
+			if held && !appReuse && p.App == appPressure {
 				appClosedAt = e.ElapsedNS
 			}
-			if !globalReuse && globalLimit && globalClosedAt == 0 {
+			if held && !globalReuse && globalLimit && globalClosedAt == 0 {
 				globalClosedAt = e.ElapsedNS
 			}
-			if stream.Reason == "slow" && p.App == slowApp {
+			if held && stream.Reason == "slow" && p.App == slowApp {
 				slowClosedAt = e.ElapsedNS
 			}
 			delete(active, p.Stream)
@@ -816,7 +822,66 @@ func (f caseFacts) disk() error {
 	if !failed || !preserved || last == nil || !f.runtime(name, last.ID, last.Generation, "a") {
 		return f.err("disk_last_acknowledgement")
 	}
-	return nil
+	return f.diskPayload(name, last)
+}
+
+// diskPayload proves the content of the last acknowledged state, whose values
+// the API redacts. After an accepted write the signed runtime environment must be
+// the one that this exact request sent. Otherwise the state is still the created
+// one, and its signed specification must be the same before and after the fault.
+func (f caseFacts) diskPayload(name string, last *AppProof) error {
+	failed, restored, accepted := false, false, ""
+	seen := map[string]bool{}
+	before, after := map[string]bool{}, map[string]bool{}
+	environments := map[string]bool{}
+	for _, e := range f.events {
+		restored = restored || e.Fault != nil && e.Fault.Phase == Restoration
+		if p := e.API; p != nil && p.Name == name && p.Action == "update" {
+			if p.HTTP == 202 && !failed {
+				accepted = p.Request
+			}
+			failed = failed || p.HTTP == 500 || p.HTTP == 503
+		}
+		receipts := []*LabReceipt{e.Lab}
+		if e.Live != nil {
+			receipts = append(receipts, e.Live.Lab)
+		}
+		for _, r := range receipts {
+			if r == nil || r.Action != LabApplication || r.Target == nil || r.Target.Name != name || r.Target.ID != last.ID || r.Target.Generation != last.Generation || r.Observation.Spec == "" || seen[r.Signature] {
+				continue
+			}
+			seen[r.Signature] = true // a repeated receipt is not a new observation
+			if failed && restored {
+				after[r.Observation.Spec] = true
+				environments[r.Observation.Environment] = true
+			} else {
+				before[r.Observation.Spec] = true
+			}
+		}
+	}
+	if len(after) != 1 {
+		return f.err("disk_acknowledged_payload")
+	}
+	for spec := range before {
+		if !after[spec] {
+			return f.err("disk_acknowledged_payload")
+		}
+	}
+	if accepted == "" {
+		if len(before) != 1 {
+			return f.err("disk_acknowledged_payload")
+		}
+		return nil
+	}
+	for n := 1; n <= pressureWrites; n++ {
+		if hashLab(pressurePayload(f.g.RunID, n)) == accepted {
+			if len(environments) == 1 && environments[pressureEnvironment(f.g.RunID, n)] {
+				return nil
+			}
+			break
+		}
+	}
+	return f.err("disk_acknowledged_payload")
 }
 
 func (f caseFacts) replay() error {

@@ -117,7 +117,8 @@ func (h *labHost) cleanupMarker(ctx context.Context, r LabRequest, o LabObservat
 		if _, err := os.Lstat(path); os.IsNotExist(err) {
 			return h.removeMarkerRun(ledger, o)
 		}
-		if !labMarkerDirectory(path) && !labNoSymlinkDirectory(path, false) {
+		// Only an unfinished directory may still belong to the agent itself.
+		if !labMarkerDirectory(path) && (ledger.State != "created" || !labNoSymlinkDirectory(path, false)) {
 			return o, "scope_invalid"
 		}
 	} else if ledger.State != "prepared" || !labMarkerDirectory(path) {

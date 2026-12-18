@@ -2,6 +2,7 @@ package genesis
 
 import (
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"hash"
@@ -18,6 +19,7 @@ const MaxCampaignEvidence = 512 << 20
 type campaignSink struct {
 	mu             sync.Mutex
 	w              io.Writer
+	key            Credential
 	run, previous  string
 	sequence       uint64
 	bytes          int
@@ -30,6 +32,36 @@ type campaignSink struct {
 	chunk          hash.Hash
 	chunkFirst     uint64
 	requestTimeout time.Duration
+}
+
+var evidenceAuth = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+// authenticateEvidence appends a MAC under the private lab key to one encoded
+// event. The event carries the hash of the previous line, so each MAC covers the
+// whole prefix. Recovery deletes only on the word of such a transcript.
+func authenticateEvidence(key Credential, data []byte) []byte {
+	return append(data[:len(data)-1:len(data)-1], `,"auth":"`+evidenceMAC(key, data)+`"}`...)
+}
+
+// transcriptKey binds the MACs to the original transcript file, if it has one.
+func transcriptKey(key Credential, transcript any) Credential {
+	id := ""
+	if f, ok := transcript.(interface{ EvidenceID() string }); ok {
+		id = f.EvidenceID()
+	}
+	return Credential{labMAC(key.value, []byte("genesis-transcript-key-v1\n"+id))}
+}
+
+func evidenceMAC(key Credential, data []byte) string {
+	return labMAC(key.value, append([]byte("genesis-transcript-v1\n"), data...))
+}
+func authenticEvidence(key Credential, line []byte) bool {
+	n := len(line) - len(`,"auth":""}`) - 64
+	if key.value == "" || n < 1 {
+		return false
+	}
+	data := append(append([]byte{}, line[:n]...), '}')
+	return hmac.Equal(line, authenticateEvidence(key, data))
 }
 
 func (s *campaignSink) emit(e CampaignEvent) error {
@@ -69,7 +101,11 @@ func (s *campaignSink) emitAt(e CampaignEvent) (int64, error) {
 			return 0, errors.New("campaign_fault_invalid")
 		}
 	}
+	e.Auth = ""
 	data, err := json.Marshal(e)
+	if err == nil && s.key.value != "" {
+		data = authenticateEvidence(s.key, data)
+	}
 	if err != nil || s.bytes+len(data)+1 > MaxCampaignEvidence {
 		s.failed = true
 		return 0, errors.New("campaign_evidence_failed")
@@ -89,7 +125,7 @@ func (s *campaignSink) emitAt(e CampaignEvent) (int64, error) {
 	return e.ElapsedNS, nil
 }
 func validCampaignEvent(e CampaignEvent, run string) bool {
-	if e.Reason != "" && e.Type != "failed" {
+	if e.Reason != "" && e.Type != "failed" || e.Auth != "" && !evidenceAuth.MatchString(e.Auth) {
 		return false
 	}
 	if e.NativeCapturedNS < 0 || (e.NativeCapturedNS != 0 && (e.Type != "native" || e.Native == nil || e.Scenario != SocketLoss || (e.Native.Operation != NativeObserve && e.Native.Operation != NativeConfigure && e.Native.Operation != NativeReverse && e.Native.Operation != NativeInject))) {
@@ -339,7 +375,7 @@ func runCampaignWorkers(parent context.Context, o ControllerOptions, b campaignB
 	slots, duration := fullCampaignSlots(o.Mode, onTarget)
 	r.OmittedScenarios = omittedScenarios(onTarget)
 	r.ScheduledDurationNS = int64(duration)
-	sink := &campaignSink{w: output, run: r.RunID, clock: clock, chunkFirst: 1}
+	sink := &campaignSink{w: output, key: transcriptKey(o.Campaign.LabKey, output), run: r.RunID, clock: clock, chunkFirst: 1}
 	if observer, ok := b.(interface{ observe(CampaignEvent) }); ok {
 		sink.observe = observer.observe
 	}
@@ -736,7 +772,13 @@ func runCampaignWorkers(parent context.Context, o ControllerOptions, b campaignB
 				}
 			}
 			cancel()
-			drain := time.NewTimer(5 * time.Second)
+			budget := 5 * time.Second
+			if schedule.busy[ScenarioLane] {
+				// A fault reverses itself first, see campaignNativeCase.abort.
+				// Cleanup is only possible after that.
+				budget = 100 * time.Second
+			}
+			drain := time.NewTimer(budget)
 			for active > 0 {
 				select {
 				case c := <-done:
@@ -772,7 +814,8 @@ func runCampaignWorkers(parent context.Context, o ControllerOptions, b campaignB
 				}
 			}
 			if !bad {
-				evaluate, stop := context.WithTimeout(context.Background(), time.Minute)
+				// The last scale keeps its full 120 seconds to converge.
+				evaluate, stop := context.WithTimeout(parent, 3*time.Minute)
 				err = b.evaluate(evaluate)
 				stop()
 				if err != nil {
@@ -782,6 +825,10 @@ func runCampaignWorkers(parent context.Context, o ControllerOptions, b campaignB
 					if r.FailureStage == "rubric" {
 						r.FailureReason = err.Error()
 					}
+				}
+				if parent.Err() != nil {
+					bad = true
+					r.End = "cancelled"
 				}
 			}
 			if bad && r.End == "completed" {

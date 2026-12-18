@@ -4,6 +4,7 @@ package genesis
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -25,6 +26,58 @@ func OpenEvidence(path string) (*os.File, int64, error) {
 		return nil, 0, ErrEvidence
 	}
 	return f, info.Size(), nil
+}
+
+// OpenRecoveryEvidence also requires a private file of this user or root,
+// because recovery deletes what the transcript names. It holds the lock of the
+// writing controller, so the transcript is final and no controller is alive.
+func OpenRecoveryEvidence(path string) (*RecoveryEvidence, error) {
+	f, _, err := OpenEvidence(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil {
+		if s, ok := info.Sys().(*syscall.Stat_t); ok && info.Mode().Perm()&0077 == 0 && s.Nlink == 1 && (s.Uid == 0 || s.Uid == uint32(os.Geteuid())) {
+			if err = LockEvidence(f); err == nil && EvidenceID(f) != "" {
+				return &RecoveryEvidence{f}, nil
+			}
+			f.Close()
+			if err == nil {
+				err = ErrEvidence
+			}
+			return nil, err
+		}
+	}
+	f.Close()
+	return nil, ErrEvidence
+}
+
+// LockEvidence gives one process the transcript and with it the API resources of
+// its run. The kernel releases the lock when the file closes or the process dies.
+func LockEvidence(f *os.File) error {
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return ErrEvidenceHeld
+	}
+	if err != nil {
+		return ErrEvidence
+	}
+	return nil
+}
+
+// EvidenceID names the file itself. A copy has another one, because the lock on
+// the original does not cover a copy. It must survive a reboot of the host.
+func EvidenceID(f *os.File) string {
+	info, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	s, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fileIdentity(f, s)
 }
 
 func CredentialFile(path string) (Credential, error) {

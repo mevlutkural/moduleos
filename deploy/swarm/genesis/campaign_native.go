@@ -138,8 +138,17 @@ func (c *campaignNativeCase) abort() {
 }
 
 func (b *campaignRuntime) pauseIntent(ctx context.Context, c *campaignNativeCase) (func(), error) {
-	if err := b.lockIntent(ctx); err != nil {
-		return nil, err
+	for {
+		if b.scalesConverged(ctx) != nil {
+			return nil, liveInvalid("timeout")
+		}
+		if err := b.lockIntent(ctx); err != nil {
+			return nil, err
+		}
+		if !b.scalesOpen() {
+			break
+		}
+		b.intentGate.Unlock() // accepted just before the lock
 	}
 	end, err := c.beginMaintenance(ctx, intentFreeze)
 	if err != nil {
@@ -150,15 +159,16 @@ func (b *campaignRuntime) pauseIntent(ctx context.Context, c *campaignNativeCase
 		a.convergencePaused.Store(true)
 	}
 	return func() {
+		if !c.committed || !c.recovered {
+			// The run has failed and its reversal still follows. A mutation that a
+			// temporary writer acknowledges now would disappear with that writer,
+			// so the lane stays frozen until the run ends.
+			return
+		}
 		for _, a := range b.http.apps {
 			a.convergencePaused.Store(false)
 		}
-		if c.committed && c.recovered {
-			_ = end(func() { b.intentGate.Unlock() })
-		} else {
-			c.clearMaintenance(intentFreeze)
-			b.intentGate.Unlock()
-		}
+		_ = end(func() { b.intentGate.Unlock() })
 	}, nil
 }
 func (b *campaignRuntime) publicHealthy(ctx context.Context) bool {
@@ -224,6 +234,33 @@ type nativeAPISnapshot struct {
 	runtimeSpec     string
 }
 
+// desiredState hashes the complete public desired state at one ETag. The API
+// redacts environment values; their keys are part of the hash.
+func (b *campaignRuntime) desiredState(ctx context.Context, name, tag string) (string, error) {
+	r, e := b.http.call(ctx, "GET", "/api/v1/apps/"+name, nil, "", true)
+	if e != nil || r.code != 200 || r.header.Get("ETag") != tag {
+		return "", liveInvalid("collector")
+	}
+	return desiredProof(r.body)
+}
+
+func desiredProof(data []byte) (string, error) {
+	var body map[string]json.RawMessage
+	if json.Unmarshal(data, &body) != nil {
+		return "", liveInvalid("collector")
+	}
+	desired := map[string]json.RawMessage{}
+	for _, k := range []string{"id", "project_id", "name", "image", "desired_generation", "desired_run_state", "replicas", "source_type", "env_vars", "ports", "volumes", "expose", "ingress_container_port"} {
+		v, ok := body[k]
+		if !ok {
+			return "", liveInvalid("collector")
+		}
+		desired[k] = v
+	}
+	canonical, _ := json.Marshal(desired)
+	return hashLab(canonical), nil
+}
+
 func (b *campaignRuntime) snapshots(ctx context.Context, stage string, emit func(CampaignEvent) error) (map[string]nativeAPISnapshot, error) {
 	// The minute mutation may have acquired its lock just before this reserved
 	// case. Drain its existing acknowledgement before freezing the baseline;
@@ -247,29 +284,16 @@ func (b *campaignRuntime) snapshots(ctx context.Context, stage string, emit func
 		if e != nil {
 			return nil, liveInvalid("collector")
 		}
-		r, e := b.http.call(ctx, "GET", "/api/v1/apps/"+name, nil, "", true)
-		if e != nil || r.code != 200 || r.header.Get("ETag") != tag {
-			return nil, liveInvalid("collector")
+		intent, e := b.desiredState(ctx, name, tag)
+		if e != nil {
+			return nil, e
 		}
-		var body map[string]json.RawMessage
-		if json.Unmarshal(r.body, &body) != nil {
-			return nil, liveInvalid("collector")
-		}
-		desired := map[string]json.RawMessage{}
-		for _, k := range []string{"id", "project_id", "name", "image", "desired_generation", "desired_run_state", "replicas", "source_type", "env_vars", "ports", "volumes", "expose", "ingress_container_port"} {
-			v, ok := body[k]
-			if !ok {
-				return nil, liveInvalid("collector")
-			}
-			desired[k] = v
-		}
-		canonical, _ := json.Marshal(desired)
 		history, e := b.live.history(ctx, name)
 		if e != nil {
 			return nil, e
 		}
 		h, _ := json.Marshal(history)
-		s := nativeAPISnapshot{app: a, intent: hashLab(canonical), history: hashLab(h)}
+		s := nativeAPISnapshot{app: a, intent: intent, history: hashLab(h)}
 		var runtime *LabReceipt
 		if stage == "before" || stage == "after" {
 			var p LabReceipt
@@ -495,9 +519,6 @@ func (b *campaignRuntime) machineCase(ctx context.Context, id ScenarioID, emit f
 		return nil, e
 	}
 	defer c.abort()
-	if emit(CampaignEvent{Type: "fault_intent", Scenario: id}) != nil {
-		return nil, liveInvalid("collector")
-	}
 	resume, e := b.pauseIntent(ctx, c)
 	if e != nil {
 		return nil, e
@@ -506,6 +527,10 @@ func (b *campaignRuntime) machineCase(ctx context.Context, id ScenarioID, emit f
 	before, e := b.snapshots(ctx, "before", emit)
 	if e != nil {
 		return nil, e
+	}
+	// The exclusion window starts here, so the preparation still counts.
+	if emit(CampaignEvent{Type: "fault_intent", Scenario: id}) != nil {
+		return nil, liveInvalid("collector")
 	}
 	start := time.Now()
 	if id == Reboot {
@@ -543,14 +568,21 @@ func (b *campaignRuntime) machineCase(ctx context.Context, id ScenarioID, emit f
 	if e = c.phase(Impairment, impaired); e != nil {
 		return nil, e
 	}
-	if _, e = c.call(ctx, NativeReverse); e != nil {
-		return nil, e
-	}
-	budget := 180 * time.Second
+	budget, from := 180*time.Second, time.Now()
 	if id == Reboot {
 		budget = max(0, 300*time.Second-time.Since(start))
 	}
-	restored, e := c.poll(ctx, budget, func(r NativeReceipt) (bool, error) { return r.Restored, nil })
+	// The agent refuses until Docker answers. A slow start has the same budget.
+	if e = b.live.wait(ctx, budget, func(ctx context.Context) (bool, error) {
+		r, e := c.call(ctx, NativeReverse)
+		if e != nil && (id != EngineRestart || r.Reason != "transport") {
+			return false, e // only the signed refusal of the agent is retried
+		}
+		return e == nil, nil
+	}); e != nil {
+		return nil, e
+	}
+	restored, e := c.poll(ctx, max(0, budget-time.Since(from)), func(r NativeReceipt) (bool, error) { return r.Restored, nil })
 	if e != nil {
 		return nil, e
 	}
@@ -595,14 +627,15 @@ func (b *campaignRuntime) ingressLoss(ctx context.Context, emit func(CampaignEve
 		return nil, e
 	}
 	defer c.abort()
-	if emit(CampaignEvent{Type: "fault_intent", Scenario: IngressLoss}) != nil {
-		return nil, liveInvalid("collector")
-	}
 	if e = b.canary(ctx, false); e != nil {
 		return nil, e
 	}
 	if e = b.canary(ctx, true); e != nil {
 		return nil, e
+	}
+	// The exclusion window starts here, so the preparation still counts.
+	if emit(CampaignEvent{Type: "fault_intent", Scenario: IngressLoss}) != nil {
+		return nil, liveInvalid("collector")
 	}
 	r, e := c.call(ctx, NativeInject)
 	if e != nil {
@@ -686,7 +719,7 @@ func (b *campaignRuntime) canary(ctx context.Context, ingress bool) (failure err
 	}
 	c, t := loopbackClient(base, 3*time.Second)
 	defer t.CloseIdleConnections()
-	r, e := http.NewRequestWithContext(ctx, "GET", base+"/", nil)
+	r, e := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(base, "/")+"/", nil)
 	if e != nil {
 		return liveInvalid("scope")
 	}
@@ -908,9 +941,6 @@ func (b *campaignRuntime) maintenance(ctx context.Context, id ScenarioID, emit f
 		return nil, e
 	}
 	defer c.abort()
-	if emit(CampaignEvent{Type: "fault_intent", Scenario: id}) != nil {
-		return nil, liveInvalid("collector")
-	}
 	resume, e := b.pauseIntent(ctx, c)
 	if e != nil {
 		return nil, e
@@ -922,6 +952,10 @@ func (b *campaignRuntime) maintenance(ctx context.Context, id ScenarioID, emit f
 	}
 	if id == Restore {
 		b.restorePending = true
+	}
+	// The exclusion window starts here, so the preparation still counts.
+	if emit(CampaignEvent{Type: "fault_intent", Scenario: id}) != nil {
+		return nil, liveInvalid("collector")
 	}
 	injected, e := c.call(ctx, NativeInject)
 	if e != nil {
@@ -1014,15 +1048,37 @@ func (b *campaignRuntime) maintenance(ctx context.Context, id ScenarioID, emit f
 // there. The real store rejected by write 76 from every sampled WAL position.
 const pressureWrites = 160
 
+func pressureEnvironment(run string, entries int) string {
+	var env []string
+	for k, v := range pressureValues(run, entries) {
+		env = append(env, k+"="+v)
+	}
+	return environmentProof(env)
+}
+
+// pressureObserved names the synthetic payload that a service runs with. Other
+// values get one fixed answer, because a hash of them would leave the target.
+func pressureObserved(run string, env []string) string {
+	proof := environmentProof(env)
+	if n := len(env) - len(pressureValues(run, 0)); n >= 1 && n <= pressureWrites && proof == pressureEnvironment(run, n) {
+		return proof
+	}
+	return hashLab([]byte("genesis-environment-unknown"))
+}
+
 func pressurePayload(run string, entries int) []byte {
+	payload, _ := json.Marshal(struct {
+		Env map[string]string `json:"env_vars"`
+	}{pressureValues(run, entries)})
+	return payload
+}
+
+func pressureValues(run string, entries int) map[string]string {
 	env := map[string]string{"OPS_MARKER": run, "OPS_CRASH": "0"}
 	for k := 0; k < entries; k++ {
 		env[fmt.Sprintf("GENESIS_PRESSURE_%02d", k)] = strings.Repeat("x", 1024)
 	}
-	payload, _ := json.Marshal(struct {
-		Env map[string]string `json:"env_vars"`
-	}{env})
-	return payload
+	return env
 }
 
 // untilWriteRejected requires an actual server-side write failure. Exhausting
@@ -1052,14 +1108,20 @@ func (b *campaignRuntime) diskPressure(ctx context.Context, emit func(CampaignEv
 	if _, _, e = b.live.converged(ctx, a, b.o.FixtureImage); e != nil {
 		return nil, e
 	}
+	// The baseline is from before the fault. Each accepted write replaces it.
+	_, tag, e := b.http.app(ctx, a.Name)
+	if e != nil {
+		return nil, liveInvalid("collector")
+	}
+	acknowledged, e := b.desiredState(ctx, a.Name, tag)
+	if e != nil {
+		return nil, e
+	}
 	c, e := b.beginNative(ctx, DiskPressure, emit)
 	if e != nil {
 		return nil, e
 	}
 	defer c.abort()
-	if emit(CampaignEvent{Type: "fault_intent", Scenario: DiskPressure}) != nil {
-		return nil, liveInvalid("collector")
-	}
 	resume, e := b.pauseIntent(ctx, c)
 	if e != nil {
 		return nil, e
@@ -1068,6 +1130,10 @@ func (b *campaignRuntime) diskPressure(ctx context.Context, emit func(CampaignEv
 	before, e := b.snapshots(ctx, "before", emit)
 	if e != nil {
 		return nil, e
+	}
+	// The exclusion window starts here, so the preparation still counts.
+	if emit(CampaignEvent{Type: "fault_intent", Scenario: DiskPressure}) != nil {
+		return nil, liveInvalid("collector")
 	}
 	injected, e := c.call(ctx, NativeInject)
 	if e != nil || !injected.WriteFailed || !injected.Impaired {
@@ -1083,6 +1149,7 @@ func (b *campaignRuntime) diskPressure(ctx context.Context, emit func(CampaignEv
 	if e != nil {
 		return nil, liveInvalid("collector")
 	}
+	accepted := 0
 	if e = untilWriteRejected(func(entries int) (int, error) {
 		r, e := b.http.call(ctx, "PATCH", "/api/v1/apps/"+a.Name, pressurePayload(b.o.Campaign.Guard.RunID, entries), tag, true)
 		if e != nil {
@@ -1096,6 +1163,11 @@ func (b *campaignRuntime) diskPressure(ctx context.Context, emit func(CampaignEv
 			return 0, liveFail("generation")
 		}
 		last, tag = current, t
+		// The response itself is the acknowledgement, not a later read.
+		if acknowledged, e = desiredProof(r.body); e != nil {
+			return 0, e
+		}
+		accepted = entries
 		return r.code, nil
 	}); e != nil {
 		return nil, e
@@ -1112,12 +1184,23 @@ func (b *campaignRuntime) diskPressure(ctx context.Context, emit func(CampaignEv
 	if e = b.live.wait(recovery, 180*time.Second, func(ctx context.Context) (bool, error) { return b.publicHealthy(ctx), nil }); e != nil {
 		return nil, e
 	}
-	current, _, e := b.http.app(recovery, a.Name)
+	current, currentTag, e := b.http.app(recovery, a.Name)
 	if e != nil || current.ID != last.ID || current.DesiredGeneration != last.DesiredGeneration {
 		return nil, liveFail("generation")
 	}
-	if _, _, e = b.live.converged(recovery, last, b.o.FixtureImage); e != nil {
+	preserved, e := b.desiredState(recovery, a.Name, currentTag)
+	if e != nil {
 		return nil, e
+	}
+	if preserved != acknowledged {
+		return nil, liveFail("generation")
+	}
+	_, runtime, e := b.live.converged(recovery, last, b.o.FixtureImage)
+	if e != nil {
+		return nil, e
+	}
+	if accepted > 0 && runtime.Observation.Environment != pressureEnvironment(b.o.Campaign.Guard.RunID, accepted) {
+		return nil, liveFail("generation")
 	}
 	if e = b.workloadConverged(recovery, 180*time.Second); e != nil {
 		return nil, e

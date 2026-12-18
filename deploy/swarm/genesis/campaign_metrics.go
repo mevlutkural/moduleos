@@ -27,6 +27,11 @@ type campaignImpairment struct {
 	recovered       int64
 	closed, command int64
 }
+type campaignScale struct{ generation, accepted int64 }
+type campaignScaleKey struct {
+	application string
+	generation  int64
+}
 type campaignMetrics struct {
 	mu                            sync.Mutex
 	duration                      time.Duration
@@ -47,7 +52,9 @@ type campaignMetrics struct {
 	intents                       map[ScenarioID]int64
 	injections                    map[ScenarioID]int64
 	streams                       []campaignMetricSample
-	streamIDs                     map[string]bool
+	streamIDs                     map[string]int64 // elapsed time of the last frame
+	streamGaps                    [][2]int64
+	streamCase                    [2]int64 // closes both streams by design
 	caseIdentity                  map[ScenarioID]LabObservation
 	canaries                      bool
 	maintenance                   map[MaintenanceRef]*maintenanceWindow
@@ -58,11 +65,14 @@ type campaignMetrics struct {
 	dispatchReceipts              map[nativeDispatchKey]bool
 	requestTimeout                time.Duration
 	nativeBootReceipts            map[string]bool
+	scales                        map[string]campaignScale // accepted, not yet observed
+	scaleHidden                   bool                     // a later scale replaced an open one
+	reconciled                    map[campaignScaleKey]int64
 }
 
 func newCampaignMetrics(mode ControllerMode, onTarget bool) *campaignMetrics {
 	_, duration := fullCampaignSlots(mode, onTarget)
-	m := &campaignMetrics{mode: mode, duration: duration, seen: map[campaignMetricKey]bool{}, planned: map[string]string{}, intents: map[ScenarioID]int64{}, streamIDs: map[string]bool{}, caseIdentity: map[ScenarioID]LabObservation{}}
+	m := &campaignMetrics{mode: mode, duration: duration, seen: map[campaignMetricKey]bool{}, planned: map[string]string{}, intents: map[ScenarioID]int64{}, streamIDs: map[string]int64{}, caseIdentity: map[ScenarioID]LabObservation{}}
 	m.injections = map[ScenarioID]int64{}
 	m.maintenance = map[MaintenanceRef]*maintenanceWindow{}
 	m.prepared = map[ScenarioID]*NativeReceipt{}
@@ -71,8 +81,57 @@ func newCampaignMetrics(mode ControllerMode, onTarget bool) *campaignMetrics {
 	m.dispatchReceipts = map[nativeDispatchKey]bool{}
 	m.requestTimeout = 10 * time.Second
 	m.nativeBootReceipts = map[string]bool{}
+	m.scales = map[string]campaignScale{}
+	m.reconciled = map[campaignScaleKey]int64{}
 	m.bursts = campaignBursts(mode, 0, duration)
 	return m
+}
+
+// observeScale follows every accepted scale until an observation within its
+// deadline shows that generation as reconciled. A later one proves nothing.
+func (m *campaignMetrics) observeScale(e CampaignEvent) {
+	if r := e.Sample; e.Type == "sample" && r != nil {
+		at := e.ElapsedNS
+		if r.MaintenanceCapturedNS > 0 {
+			at = min(at, r.MaintenanceCapturedNS) // the response, not its record
+		}
+		if r.Lane == MutationLane && r.Status == "mutation_accepted" && r.Identity != "" {
+			if _, open := m.scales[r.Identity]; open {
+				m.scaleHidden = true
+			}
+			m.scales[r.Identity] = campaignScale{r.Generation, at}
+			// A read that saw this generation first can be recorded first.
+			if seen, ok := m.reconciled[campaignScaleKey{r.Identity, r.Generation}]; ok {
+				m.scaleObserved(r.Identity, r.Generation, seen)
+			}
+		}
+		if r.Lane == ReadLane && r.Status == "healthy" {
+			m.scaleObserved(r.Identity, r.ObservedGeneration, at)
+		}
+	}
+	if p := e.API; e.Type == "api" && p != nil && p.Action == "read" && p.HTTP == 200 && p.App != nil && p.App.State == "running" && p.App.ObservedImage == p.App.Image {
+		m.scaleObserved(p.App.ID, p.App.Observed, e.ElapsedNS)
+	}
+}
+func (m *campaignMetrics) scaleObserved(id string, generation, at int64) {
+	key := campaignScaleKey{id, generation}
+	if seen, ok := m.reconciled[key]; !ok || at < seen {
+		m.reconciled[key] = at
+	}
+	if s, open := m.scales[id]; open && generation == s.generation && at-s.accepted <= int64(scaleDeadline) {
+		delete(m.scales, id)
+	}
+}
+
+// scalesObserved is for the offline reader. The controller enforces the same
+// deadline while it runs.
+func (m *campaignMetrics) scalesObserved() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.scales) != 0 || m.scaleHidden {
+		return errors.New("campaign_scale_convergence_unproven")
+	}
+	return nil
 }
 func (m *campaignMetrics) interval(lane ControllerLane, at int64) time.Duration {
 	switch lane {
@@ -110,6 +169,7 @@ func (m *campaignMetrics) observe(e CampaignEvent) {
 	if !m.started {
 		return
 	}
+	m.observeScale(e)
 	switch e.Type {
 	case "schedule_gap":
 		switch e.Lane {
@@ -123,8 +183,14 @@ func (m *campaignMetrics) observe(e CampaignEvent) {
 		}
 	case "scenario_started":
 		m.caseStart, m.caseOpen = e.ElapsedNS, true
+		if e.Scenario == SSE {
+			m.streamCase[0] = e.ElapsedNS
+		}
 	case "scenario_finished":
 		m.caseOpen = false
+		if e.Scenario == SSE {
+			m.streamCase[1] = e.ElapsedNS
+		}
 		m.lastCaseEnd = e.ElapsedNS
 	}
 	m.observeReboot(e)
@@ -159,6 +225,14 @@ func (m *campaignMetrics) observe(e CampaignEvent) {
 			m.invalid = true
 		}
 		m.intents[e.Scenario] = e.ElapsedNS
+		return
+	}
+	if e.Type == "state" && e.State != nil && e.State.Stage == "before" {
+		// Earlier transcripts announce the fault before these snapshots, which
+		// prove that nothing has been dispatched yet.
+		if _, exists := m.intents[e.Scenario]; exists {
+			m.intents[e.Scenario] = e.ElapsedNS
+		}
 		return
 	}
 	if e.Type == "live" && e.Live != nil && e.Live.Lab != nil && e.Scenario != "" {
@@ -271,7 +345,8 @@ func (m *campaignMetrics) observe(e CampaignEvent) {
 			m.hardFailure = true
 		}
 		if r.Status == "stream_frames" && r.Count > 0 && uuidText.MatchString(r.Identity) {
-			m.streamIDs[r.Identity] = true
+			m.streamGap(m.streamIDs[r.Identity], min(e.ElapsedNS, int64(m.duration)))
+			m.streamIDs[r.Identity] = e.ElapsedNS
 		}
 		if r.Status == "unavailable" || r.Status == "timeout" {
 			m.streams = append(m.streams, campaignMetricSample{lane: StreamLane, at: e.ElapsedNS, elapsed: e.ElapsedNS, status: r.Status, maintenance: r.Maintenance, captured: r.MaintenanceCapturedNS})
@@ -338,7 +413,11 @@ func (m *campaignMetrics) excluded(s campaignMetricSample) bool {
 		if f.scenario == SocketLoss {
 			end = max(f.to, f.recovered)
 		}
-		if s.elapsed < f.from || s.at > end {
+		completed := s.elapsed
+		if s.captured > 0 {
+			completed = min(completed, s.captured) // not when the record was written
+		}
+		if completed < f.from || s.at > end {
 			continue
 		}
 		switch f.scenario {
@@ -364,6 +443,47 @@ func (m *campaignMetrics) excluded(s campaignMetricSample) bool {
 	}
 	return false
 }
+
+// streamSilence is the longest time in which a consumer may report no frame.
+// The fixture logs all the time and each consumer reports about every six seconds.
+// The limit is above the consumer's own idle timeout of 30 seconds.
+const streamSilence = 45 * time.Second
+
+func (m *campaignMetrics) streamGap(from, to int64) {
+	if to-from > int64(streamSilence) {
+		m.streamGaps = append(m.streamGaps, [2]int64{from, to})
+	}
+}
+
+// streamSilent is the part of a gap that no planned interruption explains.
+func (m *campaignMetrics) streamSilent(gap [2]int64) int64 {
+	planned := [][2]int64{m.streamCase}
+	for _, f := range m.faults {
+		if m.excluded(campaignMetricSample{lane: StreamLane, at: f.from, elapsed: f.from}) {
+			end := max(f.to, f.recovered)
+			if f.scenario != SocketLoss { // as in excluded
+				end = max(end, f.closed)
+			}
+			planned = append(planned, [2]int64{f.from, end})
+		}
+	}
+	for _, w := range m.maintenance {
+		if w.closed && w.command && w.observed && w.ref.Phase != intentFreeze {
+			planned = append(planned, [2]int64{w.from, w.to})
+		}
+	}
+	sort.Slice(planned, func(i, j int) bool { return planned[i][0] < planned[j][0] })
+	silent, at := int64(0), gap[0]
+	for _, p := range planned {
+		if p[1] <= at || p[0] >= gap[1] {
+			continue
+		}
+		silent += max(0, p[0]-at)
+		at = max(at, p[1])
+	}
+	return silent + max(0, gap[1]-at)
+}
+
 func metricP95(a []int64) int64 {
 	if len(a) == 0 {
 		return -1
@@ -423,6 +543,17 @@ func (m *campaignMetrics) evaluate() error {
 	}
 	if len(m.streamIDs) != 2 {
 		return errors.New("campaign_sustained_stream_evidence_missing")
+	}
+	gaps := append([][2]int64{}, m.streamGaps...)
+	for _, last := range m.streamIDs {
+		if int64(m.duration)-last > int64(streamSilence) {
+			gaps = append(gaps, [2]int64{last, int64(m.duration)})
+		}
+	}
+	for _, g := range gaps {
+		if m.streamSilent(g) > int64(streamSilence) {
+			return errors.New("campaign_sustained_stream_silent")
+		}
 	}
 	for _, s := range m.streams {
 		if !m.excluded(s) {

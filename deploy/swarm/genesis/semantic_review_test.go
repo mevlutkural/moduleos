@@ -2,6 +2,7 @@ package genesis
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -40,6 +41,81 @@ func TestTruncatedEOFOnlyCountsForActualChunkedFraming(t *testing.T) {
 	for _, r := range []*http.Response{nil, {ContentLength: 20}, {ContentLength: -1}, {TransferEncoding: []string{"chunked"}, ContentLength: 20}} {
 		if sseReadEnd(io.ErrUnexpectedEOF, r) != "read_error" {
 			t.Fatal("non-chunked transport error accepted")
+		}
+	}
+}
+func TestCleanupRequiresTheAbsenceOfEveryProject(t *testing.T) {
+	const run = "genesis-aaaaaaaaaaaaaaaa"
+	slug := run + "-p0"
+	project := func(action string, code int, id string) CampaignEvent {
+		return CampaignEvent{API: &APIProof{Action: action, Name: slug, HTTP: code, Target: id}}
+	}
+	live := func(kind, id string) CampaignEvent {
+		return CampaignEvent{Live: &LiveEvent{Kind: kind, Application: slug, AppID: id}}
+	}
+	read, del := "project_read", "project_delete"
+	intent, created := live("intent", ""), live("created", deploymentUUID)
+	present, accepted, gone := project(read, 200, deploymentUUID), project(del, 202, ""), project(read, 404, "")
+	for _, tc := range []struct {
+		name    string
+		steps   []CampaignEvent
+		early   bool
+		want    bool
+		missing bool
+	}{
+		{name: "project_not_recorded", steps: []CampaignEvent{intent, created, present, accepted, gone}, missing: true},
+		{name: "workload_elsewhere", steps: []CampaignEvent{intent, created, present, accepted, gone}},
+		{name: "complete", steps: []CampaignEvent{intent, created, present, accepted, gone}, want: true},
+		{name: "readable_while_deleting", steps: []CampaignEvent{intent, created, present, accepted, present, present, gone}, want: true},
+		{name: "nothing_recorded"},
+		{name: "earlier_transcript", early: true, want: true},
+		{name: "unanswered_create", steps: []CampaignEvent{intent, present, accepted, gone}},
+		{name: "no_deletion", steps: []CampaignEvent{intent, created, present, gone}},
+		{name: "unverified_deletion", steps: []CampaignEvent{intent, created, accepted, gone}},
+		{name: "no_absence", steps: []CampaignEvent{intent, created, present, accepted}},
+		{name: "another_project", steps: []CampaignEvent{intent, created, project(read, 200, fixtureUUID), accepted, gone}},
+		{name: "replaced_while_deleting", steps: []CampaignEvent{intent, created, present, accepted, project(read, 200, fixtureUUID), gone}},
+		{name: "seen_again", steps: []CampaignEvent{intent, created, present, accepted, gone, present}},
+	} {
+		c := cleanupFacts{}
+		at := projectProofRequired
+		if tc.early {
+			at = at.Add(-time.Second)
+		}
+		c.lab(&LabReceipt{Observation: LabObservation{ObservedUTC: at.Format(time.RFC3339Nano)}}, run)
+		// The replay case uses the built-in root project, which always stays.
+		c.api(&APIProof{Action: "read", Name: run + "-replay", HTTP: 200, App: &AppProof{ID: fixtureUUID, Project: "80000000-0000-4000-8000-000000000001", Generation: 1, State: "running"}})
+		for n := range 4 {
+			if tc.missing && n == 3 {
+				break
+			}
+			slug, steps := fmt.Sprintf("%s-p%d", run, n), tc.steps
+			if n > 0 { // the other projects are complete
+				steps = []CampaignEvent{intent, created, present, accepted, gone}
+			}
+			owner := deploymentUUID
+			if tc.name == "workload_elsewhere" {
+				owner = fixtureUUID
+			}
+			c.live(&LiveEvent{Kind: "intent", Application: slug + "a0"}, run)
+			for i, e := range steps {
+				if e.Live != nil {
+					live := *e.Live
+					live.Application = slug
+					c.live(&live, run)
+				}
+				if i == 1 {
+					c.api(&APIProof{Action: "read", Name: slug + "a0", HTTP: 200, App: &AppProof{ID: fixtureUUID, Project: owner, Generation: 1, State: "running"}})
+				}
+				if e.API != nil {
+					proof := *e.API
+					proof.Name = slug
+					c.api(&proof)
+				}
+			}
+		}
+		if c.projectsGone() != tc.want {
+			t.Error(tc.name)
 		}
 	}
 }

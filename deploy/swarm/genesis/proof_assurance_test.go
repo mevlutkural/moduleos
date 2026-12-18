@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testGovulnReport() string {
@@ -94,10 +95,10 @@ func TestSignedAssuranceDoesNotRescueWrongUnderlyingReports(t *testing.T) {
 func TestActualGovulnCollectorRefusesMissingInvalidAndCancelledInputs(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	stop()
-	if _, e := CaptureGovulncheck(ctx, "/missing", "/missing", "/missing", "/missing"); e == nil {
+	if _, e := CaptureGovulncheck(ctx, "/missing", "/missing", "/missing", "/missing", LinuxAMD64); e == nil {
 		t.Fatal("cancelled collector accepted")
 	}
-	if _, e := CaptureGovulncheck(context.Background(), "/missing", "/missing", "/bin/sh", t.TempDir()); e == nil {
+	if _, e := CaptureGovulncheck(context.Background(), "/missing", "/missing", "/bin/sh", t.TempDir(), LinuxAMD64); e == nil {
 		t.Fatal("arbitrary command accepted")
 	}
 	b := &proofOutput{limit: 4}
@@ -113,6 +114,71 @@ func TestProofWireRejectsUnknownDuplicateLegacyAndNull(t *testing.T) {
 		var v ProofBundle
 		if decodeLab([]byte(b), &v) == nil {
 			t.Fatal("loose proof schema accepted")
+		}
+	}
+}
+
+func TestAssuranceNeedsAScanOfBothLinuxTargets(t *testing.T) {
+	verify := func(edit func(*testing.T, *proofModel)) error {
+		m := newProofModel(t)
+		edit(t, m)
+		m.b.Assurance = signProof(m.a, m.keys["assurance"])
+		m.save(t)
+		_, e := VerifyCandidateBundle(m.path, m.trustPath, m.g, m.s.Build, m.at)
+		return e
+	}
+	if e := verify(func(*testing.T, *proofModel) {}); e != nil {
+		t.Fatal(e)
+	}
+	// The stored one-hour runs hold one scan without a target.
+	if e := verify(func(t *testing.T, m *proofModel) {
+		x := m.execution(t, 0)
+		x.Target = ""
+		m.a.GovulnExecution, m.a.GovulncheckARM64 = m.json(t, x), nil
+	}); e != nil {
+		t.Fatal("older assurance unreadable", e)
+	}
+	for name, edit := range map[string]func(*testing.T, *proofModel){
+		"arm64 missing": func(_ *testing.T, m *proofModel) { m.a.GovulncheckARM64 = nil },
+		"amd64 twice":   func(_ *testing.T, m *proofModel) { m.a.GovulncheckARM64.Execution = m.a.GovulnExecution },
+		"host scan": func(t *testing.T, m *proofModel) {
+			x := m.execution(t, 0)
+			x.Target = ""
+			m.a.GovulnExecution = m.json(t, x)
+		},
+	} {
+		if verify(edit) == nil {
+			t.Error("accepted", name)
+		}
+	}
+	if len(govulnScans(AssuranceProof{}, govulnTargetsRequired)) != 0 || len(govulnScans(AssuranceProof{}, govulnTargetsRequired.Add(-time.Second))) != 1 {
+		t.Error("the exception for older assurances has no end")
+	}
+}
+
+func verifyGovulnJSON(b []byte, disclosed []string) error {
+	modules, e := govulnModules(b)
+	if e == nil && !disclosedExactly(modules, disclosed) {
+		e = proofError()
+	}
+	return e
+}
+
+func TestAssuranceDisclosesAdvisoriesOfEitherTarget(t *testing.T) {
+	for _, listed := range []bool{true, false} {
+		m := newProofModel(t)
+		// Only the arm64 scan has a module-only advisory.
+		report := m.asset(t, []byte(testGovulnReport()+`{"finding":{"osv":"GO-2026-5932","trace":[{"module":"example.test/module"}]}}`+"\n"))
+		x := m.execution(t, 0)
+		x.Target, x.Stdout = LinuxARM64, report
+		m.a.GovulncheckARM64 = &GovulnCapture{report, m.json(t, x)}
+		if listed {
+			m.a.ModuleAdvisories = []string{"GO-2026-5932"}
+		}
+		m.b.Assurance = signProof(m.a, m.keys["assurance"])
+		m.save(t)
+		if _, e := VerifyCandidateBundle(m.path, m.trustPath, m.g, m.s.Build, m.at); (e == nil) != listed {
+			t.Error(listed, e)
 		}
 	}
 }

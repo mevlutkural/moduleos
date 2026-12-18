@@ -72,11 +72,10 @@ func (a *LabAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// One exclusive serialized writer; queued requests retain their HTTP deadline.
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if r.Context().Err() != nil {
+	if lockReadState(r.Context(), &a.mu) != nil {
 		return
 	}
+	defer a.mu.Unlock()
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), labActionBudget(req.Action))
 	defer cancel()
@@ -86,6 +85,9 @@ func (a *LabAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := a.journal.begin(req, receipt.Request)
 	if reason == "ok" {
+		if req.Action == LabRecover {
+			a.hostLanes.fence(ctx)
+		}
 		observation, reason := a.backend.perform(ctx, req)
 		if labReason(reason) && validLabObservation(observation) {
 			receipt.Observation = observation

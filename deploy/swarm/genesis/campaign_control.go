@@ -11,7 +11,7 @@ func (b *campaignRuntime) stopAndRecover(ctx context.Context, scenario ScenarioI
 	if emit(CampaignEvent{Type: "fault_intent", Scenario: scenario}) != nil {
 		return LabReceipt{}, liveInvalid("collector")
 	}
-	r, err := b.lab.Do(ctx, LabRequest{Action: action})
+	r, err := b.lab.Do(ctx, LabRequest{Action: action, Process: before.ControlProcess})
 	if err != nil {
 		return r, liveLabFailure(r)
 	}

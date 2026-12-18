@@ -24,6 +24,7 @@ type GovulnExecution struct {
 	Version       string     `json:"version"`
 	Executable    string     `json:"executable"`
 	Arguments     []string   `json:"arguments"`
+	Target        Platform   `json:"target,omitempty"`
 	StartedUTC    string     `json:"started_utc"`
 	FinishedUTC   string     `json:"finished_utc"`
 	ExitCode      *int       `json:"exit_code"`
@@ -41,6 +42,23 @@ func validGovulnExecution(v GovulnExecution, subject CandidateProof, report Proo
 	a, e := time.Parse(time.RFC3339Nano, v.StartedUTC)
 	b, e2 := time.Parse(time.RFC3339Nano, v.FinishedUTC)
 	return e == nil && e2 == nil && !b.Before(a) && b.Sub(a) <= 8*time.Minute && !b.After(issued) && proofTimeFresh(at, b) && issued.Sub(b) <= 24*time.Hour && v.Schema == ProofVersion && v.Source == subject.Source && v.SourceArchive == subject.SourceArchive && v.HarnessSource == subject.HarnessSource && v.Tree == tree && digest.MatchString(tree) && revision.MatchString(v.Source) && v.Tool == "govulncheck" && v.Version == "v1.1.4" && digest.MatchString(v.Executable) && sameJSON(v.Arguments, []string{"-json", "./..."}) && v.ExitCode != nil && *v.ExitCode == 0 && v.Stdout == report
+}
+
+// Assurances before this time hold one scan for the platform of its collector.
+// The two passing one-hour runs reference such an assurance, so it stays
+// readable. Both Linux targets of that source were scanned separately.
+var govulnTargetsRequired = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+
+// govulnScans lists the scans that an assurance must hold: one for each target.
+func govulnScans(a AssuranceProof, issued time.Time) map[Platform]GovulnCapture {
+	main := GovulnCapture{a.Govulncheck, a.GovulnExecution}
+	if a.GovulncheckARM64 == nil && issued.Before(govulnTargetsRequired) {
+		return map[Platform]GovulnCapture{"": main}
+	}
+	if a.GovulncheckARM64 == nil {
+		return nil
+	}
+	return map[Platform]GovulnCapture{LinuxAMD64: main, LinuxARM64: *a.GovulncheckARM64}
 }
 
 type proofOutput struct {
@@ -88,7 +106,7 @@ func writeProofAsset(directory string, data []byte) (ProofAsset, error) {
 // CaptureGovulncheck is a local, read-only scan, never a shell hook. No raw
 // scanner output/stderr, host path or environment value is returned to the CLI.
 // It scans only the verified candidate/harness archives in a private snapshot.
-func CaptureGovulncheck(ctx context.Context, candidate, trust, scanner, directory string) (GovulnCapture, error) {
+func CaptureGovulncheck(ctx context.Context, candidate, trust, scanner, directory string, target Platform) (GovulnCapture, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return GovulnCapture{}, proofError()
 	}
@@ -96,13 +114,13 @@ func CaptureGovulncheck(ctx context.Context, candidate, trust, scanner, director
 	if e != nil {
 		return GovulnCapture{}, e
 	}
-	return captureGovulncheck(ctx, s, filepath.Dir(candidate), scanner, directory)
+	return captureGovulncheck(ctx, s, filepath.Dir(candidate), scanner, directory, target)
 }
 
 // CaptureGovulncheckFromSubject collects the same receipt before signing. The
 // receipt is evidence of collection and only gains authority when an assurance
 // signature binds it to a verified, signed candidate.
-func CaptureGovulncheckFromSubject(ctx context.Context, subject, scanner, directory string) (GovulnCapture, error) {
+func CaptureGovulncheckFromSubject(ctx context.Context, subject, scanner, directory string, target Platform) (GovulnCapture, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return GovulnCapture{}, proofError()
 	}
@@ -123,11 +141,11 @@ func CaptureGovulncheckFromSubject(ctx context.Context, subject, scanner, direct
 	if (&proofFiles{root: root, seen: map[string]int64{}}).candidate(s) != nil {
 		return GovulnCapture{}, proofError()
 	}
-	return captureGovulncheck(ctx, s, store, scanner, directory)
+	return captureGovulncheck(ctx, s, store, scanner, directory, target)
 }
 
-func captureGovulncheck(ctx context.Context, s CandidateProof, store, scanner, directory string) (result GovulnCapture, failure error) {
-	if ctx == nil || ctx.Err() != nil || !filepath.IsAbs(scanner) || !labNoSymlinkDirectory(directory, true) {
+func captureGovulncheck(ctx context.Context, s CandidateProof, store, scanner, directory string, target Platform) (result GovulnCapture, failure error) {
+	if ctx == nil || ctx.Err() != nil || (target != LinuxAMD64 && target != LinuxARM64) || !filepath.IsAbs(scanner) || !labNoSymlinkDirectory(directory, true) {
 		return GovulnCapture{}, proofError()
 	}
 	bounded, stop := context.WithTimeout(ctx, 8*time.Minute)
@@ -198,7 +216,9 @@ func captureGovulncheck(ctx context.Context, s CandidateProof, store, scanner, d
 	}
 	// Explicitly disable ambient Go workspaces/config and toolchain drift. Cache
 	// locations and PATH are inherited; no shell or user-specified argv is run.
-	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GOWORK=off", "GOENV=off", "GOTOOLCHAIN=go1.26.12"}
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GOWORK=off", "GOENV=off", "GOTOOLCHAIN=go1.26.12",
+		// The build settings of the image, not those of the collecting host.
+		"GOOS=linux", "GOARCH=" + strings.TrimPrefix(string(target), "linux/"), "CGO_ENABLED=0"}
 	start := time.Now()
 	cmd := exec.CommandContext(bounded, verified, "-json", "./...")
 	boundProofProcess(cmd)
@@ -233,7 +253,7 @@ func captureGovulncheck(ctx context.Context, s CandidateProof, store, scanner, d
 		return GovulnCapture{}, e
 	}
 	exitCode := 0
-	v := GovulnExecution{Schema: ProofVersion, Source: s.Source, Tool: "govulncheck", Version: "v1.1.4", Executable: h, Arguments: []string{"-json", "./..."}, StartedUTC: start.UTC().Format(time.RFC3339Nano), FinishedUTC: time.Now().UTC().Format(time.RFC3339Nano), ExitCode: &exitCode, Stdout: report, SourceArchive: s.SourceArchive, HarnessSource: s.HarnessSource, Tree: tree}
+	v := GovulnExecution{Schema: ProofVersion, Source: s.Source, Tool: "govulncheck", Version: "v1.1.4", Executable: h, Arguments: []string{"-json", "./..."}, Target: target, StartedUTC: start.UTC().Format(time.RFC3339Nano), FinishedUTC: time.Now().UTC().Format(time.RFC3339Nano), ExitCode: &exitCode, Stdout: report, SourceArchive: s.SourceArchive, HarnessSource: s.HarnessSource, Tree: tree}
 	data, _ := json.Marshal(v)
 	execution, e := writeProofAsset(directory, data)
 	if e != nil {

@@ -88,14 +88,25 @@ func (b *campaignTestBackend) scenario(ctx context.Context, a ScheduledAction, e
 }
 
 func TestCampaignNumericGatesUseActualRowsAndResourceIntervals(t *testing.T) {
-	for _, mode := range []string{"healthy", "planned_sse", "unplanned_sse", "malformed_sse", "duplicate", "latency", "growth", "oom", "unknown_pid", "unknown_pid_during_fault", "missing_resources"} {
+	for _, mode := range []string{"healthy", "planned_sse", "unplanned_sse", "malformed_sse", "silent_sse", "duplicate", "latency", "growth", "oom", "unknown_pid", "unknown_pid_during_fault", "missing_resources"} {
 		t.Run(mode, func(t *testing.T) {
 			m := newCampaignMetrics(ControllerFullRehearsal, false)
 			m.observe(CampaignEvent{Type: "started"})
-			for _, id := range []string{fixtureUUID, deploymentUUID} {
-				r := ControllerRow{Lane: StreamLane, Status: "stream_frames", Identity: id, Count: 1}
-				m.observe(CampaignEvent{Type: "sample", Sample: &r})
+			for at := time.Duration(0); at < m.duration; at += 6 * time.Second {
+				for _, id := range []string{fixtureUUID, deploymentUUID} {
+					// One consumer stops without any error row.
+					if mode == "silent_sse" && id == deploymentUUID && at > m.duration/2 {
+						continue
+					}
+					// The SSE case closes both streams itself.
+					if at > 30*time.Minute && at < 35*time.Minute {
+						continue
+					}
+					r := ControllerRow{Lane: StreamLane, Status: "stream_frames", Identity: id, Count: 1, MaintenanceCapturedNS: int64(at)}
+					m.observe(CampaignEvent{Type: "sample", ElapsedNS: int64(at), Sample: &r})
+				}
 			}
+			m.streamCase = [2]int64{int64(30 * time.Minute), int64(35 * time.Minute)}
 			if mode == "planned_sse" || mode == "unknown_pid_during_fault" || mode == "malformed_sse" {
 				m.faults = []campaignImpairment{{scenario: Crash, from: int64(20 * time.Minute), to: int64(21 * time.Minute), recovered: int64(21 * time.Minute)}}
 			}
@@ -403,6 +414,9 @@ func checkIntegratedRuntimeOracle(t *testing.T, mode string) {
 	defer cancel()
 	count := 0
 	cleanupProof := cleanupFacts{}
+	required := projectProofRequired
+	projectProofRequired = time.Time{}
+	defer func() { projectProofRequired = required }()
 	emit := func(e CampaignEvent) error {
 		count++
 		if !validCampaignEvent(e, o.Guard.RunID) {
@@ -413,6 +427,7 @@ func checkIntegratedRuntimeOracle(t *testing.T, mode string) {
 		}
 		cleanupProof.lab(e.Lab, o.Guard.RunID)
 		if e.Live != nil {
+			cleanupProof.live(e.Live, o.Guard.RunID)
 			cleanupProof.lab(e.Live.Lab, o.Guard.RunID)
 		}
 		if e.State != nil {
@@ -472,7 +487,15 @@ func checkIntegratedRuntimeOracle(t *testing.T, mode string) {
 			t.Fatal("integrated hook", id, err)
 		}
 	}
-	if err := b.cleanup(ctx, emit); err != nil {
+	// A full disk: the record is lost, the run's own resources still go.
+	lost := false
+	if err := b.cleanup(ctx, func(e CampaignEvent) error {
+		if err := emit(e); err != nil {
+			return err
+		}
+		lost = true
+		return errors.New("campaign_evidence_failed")
+	}); err != nil || !lost {
 		t.Fatal("scoped cleanup", err)
 	}
 	if !cleanupProof.complete() {
@@ -483,13 +506,82 @@ func checkIntegratedRuntimeOracle(t *testing.T, mode string) {
 	}
 }
 
+func TestMetricsRequireEveryAcceptedScaleToBeObserved(t *testing.T) {
+	for _, mode := range []string{"read", "cleanup", "never", "older_generation", "unhealthy_read", "pending_cleanup", "late_read", "late_cleanup", "replaced", "read_recorded_first"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newCampaignMetrics(ControllerOneHour, true)
+			m.observe(CampaignEvent{Type: "started"})
+			at := int64(time.Minute)
+			observe := func(r ControllerRow) { m.observe(CampaignEvent{Type: "sample", ElapsedNS: at, Sample: &r}) }
+			read := ControllerRow{Lane: ReadLane, Status: "healthy", Identity: fixtureUUID, Generation: 4, ObservedGeneration: 4}
+			if mode == "read_recorded_first" {
+				observe(read)
+			}
+			observe(ControllerRow{Lane: MutationLane, Status: "mutation_accepted", Identity: fixtureUUID, Generation: 4})
+			cleanup := &APIProof{Action: "read", HTTP: 200, App: &AppProof{ID: fixtureUUID, Generation: 4, Observed: 4, State: "running"}}
+			at += int64(scaleDeadline)
+			if strings.HasPrefix(mode, "late_") {
+				at++
+			}
+			switch mode {
+			case "read", "late_read":
+				observe(read)
+			case "replaced":
+				observe(ControllerRow{Lane: MutationLane, Status: "mutation_accepted", Identity: fixtureUUID, Generation: 5})
+				read.Generation, read.ObservedGeneration = 5, 5
+				observe(read)
+			case "older_generation":
+				read.ObservedGeneration = 3
+				observe(read)
+			case "unhealthy_read":
+				read.Status = "unavailable"
+				observe(read)
+			case "cleanup", "late_cleanup":
+				m.observe(CampaignEvent{Type: "api", ElapsedNS: at, API: cleanup})
+			case "pending_cleanup":
+				cleanup.App.Observed = 3
+				m.observe(CampaignEvent{Type: "api", ElapsedNS: at, API: cleanup})
+			}
+			if err := m.scalesObserved(); (err == nil) != (mode == "read" || mode == "cleanup" || mode == "read_recorded_first") {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFaultExclusionStartsWhenNothingWasDispatchedBefore(t *testing.T) {
+	m := newCampaignMetrics(ControllerOneHour, true)
+	at := func(s float64) int64 { return int64(s * float64(time.Second)) }
+	m.observe(CampaignEvent{Type: "started"})
+	m.observe(CampaignEvent{Type: "fault_intent", Scenario: EngineRestart, ElapsedNS: at(10)})
+	m.observe(CampaignEvent{Type: "state", Scenario: EngineRestart, ElapsedNS: at(20), State: &StateReceipt{Stage: "before"}})
+	for i, phase := range []Kind{Injection, Impairment, Restoration} {
+		m.observe(CampaignEvent{Type: "fault", Scenario: EngineRestart, ElapsedNS: at(21 + float64(i)), Fault: &CampaignFault{Phase: phase}})
+	}
+	for _, tc := range []struct {
+		name                   string
+		slot, captured, record float64
+		want                   bool
+	}{
+		{"during_the_preparation", 15, 15.5, 15.5, false},
+		{"recorded_after_the_dispatch", 15, 19, 22, false},
+		{"during_the_fault", 20, 20.5, 20.5, true},
+	} {
+		s := campaignMetricSample{lane: ProbeLane, probe: LiveProbe, status: "unavailable", at: at(tc.slot), captured: at(tc.captured), elapsed: at(tc.record)}
+		if m.invalid || m.excluded(s) != tc.want {
+			t.Fatal(tc.name, m.invalid)
+		}
+	}
+}
+
 type proofRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f proofRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestIntegratedBaselineRetainsPendingMutationDeadline(t *testing.T) {
-	for _, expired := range []bool{false, true} {
-		t.Run(fmt.Sprint(expired), func(t *testing.T) {
+	for _, name := range []string{"baseline", "baseline_expired", "final", "final_expired"} {
+		t.Run(name, func(t *testing.T) {
+			expired := strings.HasSuffix(name, "_expired")
 			o, m := liveModelOptions(t, "")
 			opts := ControllerOptions{Mode: ControllerFullRehearsal, Disposable: true, BaseURL: o.APIBase, TargetPlatform: o.Guard.Platform, Expected: o.Expected, Credential: o.APIKey, RequestTimeout: time.Second, FixtureImage: o.Guard.FixtureA, CandidateManifest: imageDigest(o.Guard.CandidateReference), Campaign: &CampaignInputs{Guard: o.Guard, LabBase: o.LabBase, LabKey: o.LabKey, SingleController: true}}
 			b := newCampaignRuntime(opts)
@@ -523,7 +615,12 @@ func TestIntegratedBaselineRetainsPendingMutationDeadline(t *testing.T) {
 					m.mu.Unlock()
 				}
 			}()
-			_, err := b.baselineFor(ctx, BaselineEarly, func(CampaignEvent) error { return nil })
+			var err error
+			if strings.HasPrefix(name, "final") {
+				err = b.scalesConverged(ctx)
+			} else {
+				_, err = b.baselineFor(ctx, BaselineEarly, func(CampaignEvent) error { return nil })
+			}
 			if (err != nil) != expired || (expired && owned.changed.IsZero()) {
 				t.Fatal("baseline reset deadline or rejected valid pending convergence", expired, err)
 			}

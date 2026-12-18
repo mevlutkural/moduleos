@@ -264,7 +264,7 @@ func (w *Witness) execute(ctx context.Context, req WitnessRequest, raw []byte) (
 		r.Arm = &arm
 		valid = true
 	case WitnessRelease:
-		if w.lease == nil || w.lease.arm.Lease != req.Lease || w.lease.arm.Scenario != req.Scenario {
+		if w.lease == nil || !now.Before(w.lease.deadline) || w.lease.arm.Lease != req.Lease || w.lease.arm.Scenario != req.Scenario {
 			break
 		}
 		v, e := w.agent.call(ctx, NativeObserve, req.Scenario, req.Lease, nil)

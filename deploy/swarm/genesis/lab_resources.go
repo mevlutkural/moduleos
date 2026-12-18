@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 )
 
@@ -87,12 +88,42 @@ func (h *labHost) resourceSample(ctx context.Context, o LabObservation) (LabObse
 		return o, "scope_invalid"
 	}
 	r.Restarts = uint64(c.Container.RestartCount)
-	r.OOMKilled = c.Container.State.OOMKilled
+	killed, reason := h.controlOOM(ctx)
+	if reason != "ok" {
+		return o, reason
+	}
+	r.OOMKilled = c.Container.State.OOMKilled || killed
 	if !r.valid() {
 		return o, "scope_invalid"
 	}
 	o.Resources = r
 	return o, "ok"
+}
+
+// controlOOM reports a memory kill in any retained container of the control
+// service. Swarm replaces a killed task, so the running container alone would
+// hide a kill that happened between two samples.
+func (h *labHost) controlOOM(ctx context.Context) (bool, string) {
+	containers, err := h.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: client.Filters{}.Add("label", "com.docker.swarm.service.id="+h.g.ControlServiceID)})
+	if err != nil {
+		return false, "transport"
+	}
+	for _, item := range containers.Items {
+		if item.ID == h.controlContainer {
+			continue
+		}
+		c, err := h.cli.ContainerInspect(ctx, item.ID, client.ContainerInspectOptions{})
+		if errdefs.IsNotFound(err) {
+			continue // the task history limit removed it
+		}
+		if err != nil || c.Container.State == nil {
+			return false, "transport"
+		}
+		if c.Container.State.OOMKilled {
+			return true, "ok"
+		}
+	}
+	return false, "ok"
 }
 
 func parseProcResources(stat string, ticks uint64, pageSize int) (cpu, rss uint64, err error) {

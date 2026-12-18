@@ -69,6 +69,9 @@ func newProofModelFor(t *testing.T, change func(*LabGuard)) *proofModel {
 		k := ProofKey{Role: role, Public: base64.StdEncoding.EncodeToString(pub)}
 		if strings.HasPrefix(role, "native-") {
 			k.Machine = testDigest(role)
+			if role == "native-"+string(g.Platform) {
+				k.Machine = g.NativeHost.Machine
+			}
 		}
 		m.t.Keys = append(m.t.Keys, k)
 		m.keys[role] = key
@@ -123,7 +126,10 @@ func newProofModelFor(t *testing.T, change func(*LabGuard)) *proofModel {
 	}
 	provenance := m.json(t, map[string]any{"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://slsa.dev/provenance/v1", "subject": subjects, "predicate": map[string]any{"buildDefinition": map[string]any{"buildType": "https://example.test/synthetic", "resolvedDependencies": []any{map[string]any{"uri": "git+https://github.com/mevlutkural/moduleos", "digest": map[string]string{"gitCommit": g.Source}}}}, "runDetails": map[string]any{"builder": map[string]string{"id": m.t.Builder}, "metadata": map[string]string{"invocationId": "synthetic-only", "startedOn": m.at.Add(-time.Hour).Format(time.RFC3339Nano), "finishedOn": m.at.Add(-time.Minute).Format(time.RFC3339Nano)}}}})
 	m.a = AssuranceProof{Schema: ProofVersion, Kind: "assurance", Source: g.Source, Index: m.s.Index.Digest, IssuedUTC: m.at.Format(time.RFC3339Nano), CI: ci, Govulncheck: gov, Gitleaks: m.asset(t, []byte("[]")), SourceSBOM: sbom(m.s.SourceArchive.Digest), Notices: m.asset(t, []byte("synthetic-package MIT")), Provenance: provenance, ModuleAdvisories: []string{}}
-	m.a.GovulnExecution = m.json(t, m.execution(t, 0))
+	execution := m.execution(t, 0)
+	m.a.GovulnExecution = m.json(t, execution)
+	execution.Target = LinuxARM64
+	m.a.GovulncheckARM64 = &GovulnCapture{gov, m.json(t, execution)}
 	for _, p := range m.s.Platforms {
 		scan := m.json(t, map[string]any{"SchemaVersion": 2, "ArtifactName": "candidate@" + p.Manifest.Digest, "ArtifactType": "container_image", "Metadata": map[string]any{"ImageID": p.Config.Digest}, "Results": []any{map[string]any{"Target": "synthetic", "Class": "os-pkgs", "Type": "alpine", "Vulnerabilities": []any{}}}})
 		m.a.Images = append(m.a.Images, ImageAssurance{p.Platform, scan, sbom(p.Manifest.Digest)})
@@ -145,6 +151,12 @@ func TestCandidateBundleExactBindingsAndNoQualificationClaim(t *testing.T) {
 	x, _ := platformCandidate(m.s, g.Platform)
 	g.CandidateReference = "candidate@" + x.Manifest.Digest
 	g.CandidateConfig = x.Config.Digest
+	if _, e = VerifyCandidateBundle(m.path, m.trustPath, g, m.s.Build, m.at); e == nil {
+		t.Fatal("native proof of another machine accepted")
+	}
+	host := *g.NativeHost
+	host.Machine = testDigest("native-" + string(g.Platform))
+	g.NativeHost = &host
 	if _, e = VerifyCandidateBundle(m.path, m.trustPath, g, m.s.Build, m.at); e != nil {
 		t.Fatal(e)
 	}

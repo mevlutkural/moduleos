@@ -207,6 +207,7 @@ func (b *completeModelBackend) scenario(_ context.Context, a ScheduledAction, em
 			b.cleanupFacts.lab(event.Lab, b.g.RunID)
 		}
 		if event.Live != nil {
+			b.cleanupFacts.live(event.Live, b.g.RunID)
 			b.cleanupFacts.lab(event.Live.Lab, b.g.RunID)
 		}
 		if event.State != nil {
@@ -563,9 +564,10 @@ func semanticCaseFixture(g LabGuard, a, w ed25519.PrivateKey, id ScenarioID, col
 		if id == DiskPressure {
 			name = g.RunID + "-disk"
 			s.api(name, "read", 200, fixtureUUID, 1)
+			s.addLab(s.lab(LabApplication, name, fixtureUUID, 1, "a"))
 			s.api(name, "update", 503, "", 0)
 			s.api(name, "read", 200, fixtureUUID, 1)
-			s.addLab(s.lab(LabApplication, name, fixtureUUID, 1, "a"))
+			s.afterRestoration = func() { s.addLab(s.lab(LabApplication, name, fixtureUUID, 1, "a")) }
 		}
 		s.finish()
 	}

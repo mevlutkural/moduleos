@@ -23,7 +23,7 @@ func main() {
 func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	f := flag.NewFlagSet("genesis-proof", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
-	var mode, source, directory, subject, candidate, assurance, amd64, arm64, trust, key, guard, base, output, scanner string
+	var mode, source, directory, subject, candidate, assurance, amd64, arm64, trust, key, guard, base, output, scanner, target string
 	var build genesis.ExpectedBuild
 	f.StringVar(&build.Commit, "expected-source", "", "frozen public revision")
 	f.StringVar(&build.Version, "expected-version", "", "frozen candidate version")
@@ -42,6 +42,7 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	f.StringVar(&base, "api-base", "", "actual native guest loopback origin")
 	f.StringVar(&output, "output", "", "new private envelope or bundle")
 	f.StringVar(&scanner, "scanner", "", "actual local govulncheck v1.1.4 binary")
+	f.StringVar(&target, "target", "", "linux/amd64 or linux/arm64, the image platform to scan for")
 	refuse := func() int { fmt.Fprintln(diagnostic, "candidate_proof_invalid"); return 2 }
 	if f.Parse(args) != nil || f.NArg() != 0 || ctx == nil || ctx.Err() != nil {
 		return refuse()
@@ -59,9 +60,9 @@ func run(ctx context.Context, args []string, out, diagnostic io.Writer) int {
 	case "capture-govuln":
 		switch {
 		case subject == "" && candidate != "" && trust != "":
-			result, err = genesis.CaptureGovulncheck(ctx, candidate, trust, scanner, directory)
+			result, err = genesis.CaptureGovulncheck(ctx, candidate, trust, scanner, directory, genesis.Platform(target))
 		case subject != "" && candidate == "" && trust == "":
-			result, err = genesis.CaptureGovulncheckFromSubject(ctx, subject, scanner, directory)
+			result, err = genesis.CaptureGovulncheckFromSubject(ctx, subject, scanner, directory, genesis.Platform(target))
 		default:
 			return refuse()
 		}

@@ -40,7 +40,7 @@ func (m *proofModel) execution(t *testing.T, code int) GovulnExecution {
 	if e != nil {
 		t.Fatal(e)
 	}
-	return GovulnExecution{Schema: ProofVersion, Source: m.g.Source, Tool: "govulncheck", Version: "v1.1.4", Executable: testDigest("scanner"), Arguments: []string{"-json", "./..."}, StartedUTC: m.at.Add(-time.Minute).Format(time.RFC3339Nano), FinishedUTC: m.at.Format(time.RFC3339Nano), ExitCode: &code, Stdout: m.a.Govulncheck, SourceArchive: m.s.SourceArchive, HarnessSource: m.s.HarnessSource, Tree: tree}
+	return GovulnExecution{Schema: ProofVersion, Source: m.g.Source, Tool: "govulncheck", Version: "v1.1.4", Executable: testDigest("scanner"), Arguments: []string{"-json", "./..."}, Target: LinuxAMD64, StartedUTC: m.at.Add(-time.Minute).Format(time.RFC3339Nano), FinishedUTC: m.at.Format(time.RFC3339Nano), ExitCode: &code, Stdout: m.a.Govulncheck, SourceArchive: m.s.SourceArchive, HarnessSource: m.s.HarnessSource, Tree: tree}
 }
 func TestScannerSnapshotRefusesTraversalLinksForeignOverlayAndChangedInputs(t *testing.T) {
 	source := proofTar(t, map[string]string{"go.mod": "module github.com/mevlutkural/moduleos\n", "apps/control-plane/model.go": "package model\n"})

@@ -16,6 +16,12 @@ import (
 	"time"
 )
 
+// streamRollover renews a stream before SSE_MAX_DURATION (default 30 minutes).
+const streamRollover = 25 * time.Minute
+
+// scaleDeadline bounds the convergence of one accepted scale.
+const scaleDeadline = 120 * time.Second
+
 type controllerApp struct {
 	mu                sync.Mutex
 	mutationMu        sync.Mutex // baseline observation excludes mutations, not reads
@@ -342,14 +348,17 @@ func (b *httpController) execute(ctx context.Context, j controllerJob) []Control
 	row.LatencyNS = latency
 	row.Identity = current.ID
 	row.Generation = current.DesiredGeneration
-	row.ObservedGeneration = current.ObservedGeneration
+	// Only a running application with the expected image proves a generation.
+	if current.ObservedState == "running" && imageDigest(current.ObservedImage) == imageDigest(b.o.FixtureImage) {
+		row.ObservedGeneration = current.ObservedGeneration
+	}
 	if !a.matches(current) {
 		row.Status = "identity_mismatch"
 		return []ControllerRow{row}
 	}
 	// A first successful observation after the deadline cannot prove that
 	// convergence happened within it, even if the application is healthy now.
-	if !a.convergencePaused.Load() && !a.changed.IsZero() && time.Since(a.changed) > 120*time.Second {
+	if !a.convergencePaused.Load() && !a.changed.IsZero() && time.Since(a.changed) > scaleDeadline {
 		row.Status = "failed"
 		if current.ObservedGeneration == current.DesiredGeneration && current.ObservedState == "running" && imageDigest(current.ObservedImage) == imageDigest(b.o.FixtureImage) {
 			row.Status = "invalid" // timing is unknown, not a witnessed product failure
@@ -379,6 +388,7 @@ func (b *httpController) execute(ctx context.Context, j controllerJob) []Control
 		Replicas int `json:"replicas"`
 	}{replicas})
 	a.uncertain = true
+	sent := time.Now()
 	r, err := b.call(ctx, "POST", "/api/v1/apps/"+current.Name+"/scale", payload, tag, true)
 	var accepted struct {
 		Operation  string `json:"operation"`
@@ -399,7 +409,7 @@ func (b *httpController) execute(ctx context.Context, j controllerJob) []Control
 	a.app.DesiredGeneration = accepted.Generation
 	a.uncertain = false
 	a.app.Replicas = replicas
-	a.changed = time.Now()
+	a.changed = sent.Add(time.Duration(r.latency)) // the response, as the offline reader counts
 	row.Status = "mutation_accepted"
 	row.Generation = accepted.Generation
 	return []ControllerRow{row}
@@ -506,7 +516,7 @@ func (b *httpController) streamsMode(ctx context.Context, emit func(ControllerRo
 		go func() {
 			defer wg.Done()
 			for ctx.Err() == nil {
-				connectionCtx, stop := context.WithTimeout(ctx, 25*time.Minute)
+				connectionCtx, stop := context.WithTimeout(ctx, streamRollover)
 				bad := b.stream(connectionCtx, client, name, emitStream)
 				stop()
 				if bad && strict {
@@ -602,7 +612,7 @@ func (b *httpController) stream(ctx context.Context, client *http.Client, name s
 		trailing = token != nil && atEOF && advance == len(data) && (len(data) == 0 || data[len(data)-1] != '\n')
 		return advance, token, err
 	})
-	var frames uint64
+	var frames, logs, reported uint64
 	event, dataSeen, heartbeat := "", false, false
 	terminalDiagnostic := ""
 	last := time.Now()
@@ -660,14 +670,18 @@ func (b *httpController) stream(ctx context.Context, client *http.Client, name s
 				return true
 			}
 			frames++
+			if event == "log" {
+				logs++
+			}
 			idle.Reset(30 * time.Second)
 			event, dataSeen, heartbeat = "", false, false
 		}
-		if (frames == 1 && line == "") || time.Since(last) >= 5*time.Second {
-			if emit(ControllerRow{Lane: StreamLane, Status: "stream_frames", Count: frames}) != nil {
+		// Only new log events are progress, not a comment that keeps the stream open.
+		if logs > reported && (reported == 0 || time.Since(last) >= 5*time.Second) {
+			if emit(ControllerRow{Lane: StreamLane, Status: "stream_frames", Count: logs}) != nil {
 				return true
 			}
-			last = time.Now()
+			last, reported = time.Now(), logs
 		}
 	}
 	if errors.Is(scanner.Err(), bufio.ErrTooLong) || boundedBody.N == 0 {
@@ -680,6 +694,11 @@ func (b *httpController) stream(ctx context.Context, client *http.Client, name s
 	}
 	if ctx.Err() != nil {
 		return frames == 0
+	}
+	// A clean end between the lines of an event is not an outage.
+	if scanner.Err() == nil && (event != "" || dataSeen) && !idleExpired.Load() {
+		_ = emit(ControllerRow{Lane: StreamLane, Status: "invalid_response", Diagnostic: "event_incomplete", HTTP: 200, Count: frames})
+		return true
 	}
 	status := "unavailable"
 	if idleExpired.Load() {

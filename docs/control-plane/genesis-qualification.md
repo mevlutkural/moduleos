@@ -33,10 +33,30 @@ defects in the harness, and they were fixed. The product was not changed.
   free. The restore copy and the rotated Secret carry the lease of their fault.
   The next start time comes from the exact event that ended a scenario. The lease
   timer repeats a failed reversal.
+- The disk-full scenario compared only the identity and generation of the last
+  acknowledged application state. It now also proves the content, including the
+  environment values that the API redacts. In both passing runs the first write
+  under full disk was rejected, so the created state was the last acknowledged one.
+  The signed service specification and the container were the same before and after.
+- Every transcript line now carries a MAC under the private lab key, and recovery
+  accepts only such a transcript. The stored transcripts predate this.
+- The govulncheck report in both stored assurances was collected on macOS, so it did
+  not cover Linux-only code. On 2026-12-17 the same source (`9eb8b9f`) was scanned for
+  linux/amd64 and linux/arm64 with the build settings of the image: no
+  vulnerabilities found. An assurance from 2026-12-18 on must hold both scans.
+
+- The transcript now records the deletion and the final 404 of every project. The
+  stored transcripts do not: for both passing runs, project removal rests on the
+  controller, which finished its cleanup only after every 404.
+- An out-of-memory kill of a control-plane task that was already being replaced is
+  now a failure too. The passing runs checked only the current task at each sample.
 
 Neither passing run was interrupted or needed recovery. The fixed verifier was run
-again on the stored evidence of both and gave byte-identical results. No one-hour
-run has been made with the fixed harness.
+again on the stored evidence of both, and both still pass. It excludes slightly less
+time around faults, so it counts more responses: 16,518 instead of 16,437 on arm64
+and 17,089 instead of 17,084 on amd64, all successful. Every other result is
+identical, and the tables below show the original numbers. No one-hour run has been
+made with the fixed harness.
 
 ## Attempts
 

@@ -92,6 +92,45 @@ func deploymentProof(b []byte) (DeploymentProof, error) {
 
 // Extract only typed response observations. No raw URL/path/error, header,
 // credential, environment value or idempotency token can enter this format.
+func (b *campaignRuntime) recordAPI(emit func(CampaignEvent) error) func(string, string, []byte, string, string, string, apiResponse) error {
+	return func(method, path string, body []byte, tag, key, auth string, r apiResponse) error {
+		if r.code == 0 {
+			return nil
+		}
+		p, e := observeProject(b.o.Campaign.Guard.RunID, method, path, auth, r)
+		if p == nil && e == nil {
+			p, e = observeAPI(b.o.Campaign.Guard.RunID, method, path, body, tag, key, auth, r)
+		}
+		if e != nil || p == nil {
+			return e
+		}
+		return emit(CampaignEvent{Type: "api", API: p})
+	}
+}
+
+// observeProject records the identity, the deletion and the absence of a project.
+func observeProject(run, method, path, auth string, r apiResponse) (*APIProof, error) {
+	slug, ok := strings.CutPrefix(path, "/api/v1/projects/")
+	action := map[string]string{"GET": "project_read", "DELETE": "project_delete"}[method]
+	if !ok || action == "" || strings.ContainsAny(slug, "/?") {
+		return nil, nil
+	}
+	p := &APIProof{Schema: semanticVersion, Action: action, Name: slug, Method: method, Auth: auth, Request: hashLab(nil), HTTP: r.code, LatencyNS: r.latency, HistoryCount: -1}
+	if action == "project_read" && r.code == 200 {
+		var v struct {
+			ID   string `json:"id"`
+			Slug string `json:"slug"`
+		}
+		if selected(r.body, &v) != nil || v.Slug != slug || !uuidText.MatchString(v.ID) {
+			return nil, errors.New("observation_invalid")
+		}
+		p.Target = v.ID
+	}
+	if !validAPIProof(*p, run) {
+		return nil, errors.New("observation_invalid")
+	}
+	return p, nil
+}
 func observeAPI(run, method, path string, body []byte, tag, key, auth string, r apiResponse) (*APIProof, error) {
 	base, query, _ := strings.Cut(path, "?")
 	if !strings.HasPrefix(base, "/api/v1/apps") {
@@ -239,7 +278,7 @@ func observeAPI(run, method, path string, body []byte, tag, key, auth string, r 
 	return p, nil
 }
 func validAPIProof(p APIProof, run string) bool {
-	method := map[string]string{"create": "POST", "read": "GET", "update": "PATCH", "delete": "DELETE", "scale": "POST", "start": "POST", "stop": "POST", "deploy": "POST", "rollback": "POST", "history": "GET", "deployment": "GET"}[p.Action]
+	method := map[string]string{"create": "POST", "read": "GET", "update": "PATCH", "delete": "DELETE", "scale": "POST", "start": "POST", "stop": "POST", "deploy": "POST", "rollback": "POST", "history": "GET", "deployment": "GET", "project_read": "GET", "project_delete": "DELETE"}[p.Action]
 	if method == "" || p.Method != method {
 		return false
 	}
@@ -260,6 +299,8 @@ func validAPIProof(p APIProof, run string) bool {
 	}
 	switch p.Action {
 	case "create", "read", "update", "delete", "scale", "start", "stop", "deploy", "rollback", "history", "deployment":
+	case "project_read", "project_delete":
+		return p.App == nil && p.Ack == nil && p.Deployment == nil && p.History == nil && p.HistoryCount == -1 && p.OperationGeneration == 0 && p.Key == "" && p.Image == "" && p.IfMatch == (TagProof{}) && p.ETag == (TagProof{}) && (p.Target != "") == (p.Action == "project_read" && p.HTTP == 200)
 	default:
 		return false
 	}

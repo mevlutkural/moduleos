@@ -3,12 +3,15 @@ package genesis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -155,7 +158,7 @@ func TestNativeServiceUpdatesUseCASAndNeverDropUnrelatedMounts(t *testing.T) {
 // A reversed fault is settled only once the running task uses the original
 // mounts again. Only then are the aborted copy and secret removed.
 func TestRecoverySettlesAbortedRestoreAndRotation(t *testing.T) {
-	for _, mode := range []string{"restore", "still_mounted", "volume_reuse", "volume_owner", "running_user", "rotation", "old_secret", "secret_owner"} {
+	for _, mode := range []string{"restore", "still_mounted", "volume_reuse", "volume_owner", "running_user", "refused_restore", "rotation", "old_secret", "secret_owner", "refused_rotation"} {
 		t.Run(mode, func(t *testing.T) {
 			g, key, _ := nativeTestGuard(t)
 			h, engine := newLabEngineFixture(t, g)
@@ -174,7 +177,7 @@ func TestRecoverySettlesAbortedRestoreAndRotation(t *testing.T) {
 			volume, container, created := true, true, true
 			engine.extra = func(w http.ResponseWriter, r *http.Request, p string) bool {
 				owner := testDigest("lease")
-				if mode == "volume_owner" || mode == "secret_owner" {
+				if mode == "volume_owner" || mode == "secret_owner" || strings.HasPrefix(mode, "refused") {
 					owner = "" // same name and run, but not created by this fault
 				}
 				missing := func() bool {
@@ -223,18 +226,32 @@ func TestRecoverySettlesAbortedRestoreAndRotation(t *testing.T) {
 				return true
 			}
 			scenario := Restore
-			if mode == "rotation" || mode == "old_secret" || mode == "secret_owner" {
+			if mode == "rotation" || mode == "old_secret" || mode == "secret_owner" || mode == "refused_rotation" {
 				scenario = Rotation
 			}
 			n := &nativeFaultHost{h: h, key: key}
 			s := &nativeState{Run: g.RunID, Scope: nativeScope(g), Scenario: scenario, Lease: testDigest("lease"), OriginalBoot: testDigest("boot"), Stage: "restored", EffectStarted: true, OriginalVolume: "fixture-data", VolumeName: copyName}
 			s.Before = *engine.controlSpec
 			if scenario == Rotation {
-				s.VolumeName = ""
+				s.VolumeName, s.SecretName = "", secretName
+			}
+			if strings.HasPrefix(mode, "refused") {
+				// Injection found the name taken and never tried to create it.
+				s.VolumeName, s.SecretName = "", ""
 			}
 			e := n.settle(context.Background(), s)
+			// The handler runs on the server's goroutine.
+			engine.mu.Lock()
+			volumeLeft, containerLeft, secretLeft := volume, container, created
+			engine.mu.Unlock()
+			if strings.HasPrefix(mode, "refused") {
+				if e != nil || !volumeLeft || !secretLeft || !containerLeft {
+					t.Fatal("pre-existing resource blocks recovery or was removed", e)
+				}
+				return
+			}
 			if mode == "restore" || mode == "rotation" {
-				if e != nil || mode == "restore" && volume || mode == "rotation" && created {
+				if e != nil || mode == "restore" && volumeLeft || mode == "rotation" && secretLeft {
 					t.Fatal("aborted fault left a resource", e)
 				}
 				if e = n.settle(context.Background(), s); e != nil {
@@ -242,7 +259,7 @@ func TestRecoverySettlesAbortedRestoreAndRotation(t *testing.T) {
 				}
 				return
 			}
-			if e == nil || !volume || !created || !container {
+			if e == nil || !volumeLeft || !secretLeft || !containerLeft {
 				t.Fatal("removed before it was proven unused", e)
 			}
 		})
@@ -279,5 +296,84 @@ func TestNativeWatchdogRepeatsFailedReversal(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("watchdog stopped after a failed reversal", count)
 		}
+	}
+}
+
+func TestStalledRestoreCopyDoesNotHoldTheReversal(t *testing.T) {
+	n := &nativeFaultHost{}
+	ctx, cancel := context.WithCancel(context.Background())
+	release, started := make(chan struct{}), make(chan struct{})
+	go func() { <-started; cancel() }()
+	// The disk does not answer, so this work cannot see the cancellation.
+	if e := n.offline(ctx, func() error { close(started); <-release; return nil }); !errors.Is(e, context.Canceled) {
+		t.Fatal("the caller waited for the disk", e)
+	}
+	// The copy stays while something may still write to it.
+	s := &nativeState{Run: "run", VolumeName: "run-restore", OriginalVolume: "original"}
+	if e := n.removeRestoreCopy(context.Background(), s); e == nil || e.Error() != "native_io_pending" {
+		t.Fatal("removed the copy during a write", e)
+	}
+	if n.offline(context.Background(), func() error { return nil }) == nil {
+		t.Fatal("two offline operations at once")
+	}
+	close(release)
+	for deadline := time.Now().Add(10 * time.Second); n.offlineBusy(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("ended work still counts")
+		}
+	}
+	if e := n.offline(context.Background(), func() error { return nil }); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestOnlyAValidLeaseAllowsTheFirstCommit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arm  *WitnessArm
+		want bool
+	}{
+		"none":    {nil, true},
+		"invalid": {&WitnessArm{ExpiresUTC: "soon"}, true},
+		"expired": {&WitnessArm{ExpiresUTC: time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)}, true},
+		"valid":   {&WitnessArm{ExpiresUTC: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)}, false},
+	} {
+		if (&nativeState{Arm: tc.arm}).expired() != tc.want {
+			t.Error(name)
+		}
+	}
+}
+
+// A path that names another file by now must not identify the running process.
+func TestExecutableProofIdentifiesTheRunningImage(t *testing.T) {
+	if path := os.Getenv("GENESIS_EXECUTABLE_PROOF"); path != "" {
+		before, e := executableProof()
+		if e != nil || os.Rename(path+".next", path) != nil {
+			t.Fatal("fixture", e)
+		}
+		after, e := executableProof()
+		if runtime.GOOS == "linux" && (e != nil || after != before) || runtime.GOOS != "linux" && e == nil {
+			t.Fatal("replaced path identified the process", e)
+		}
+		return
+	}
+	path, e := os.Executable()
+	if e != nil {
+		t.Fatal(e)
+	}
+	data, e := os.ReadFile(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got, e := executableProof(); e != nil || got != hashLab(data) {
+		t.Fatal("running image not identified", e)
+	}
+	copied := filepath.Join(t.TempDir(), "genesis.test")
+	if os.WriteFile(copied, data, 0700) != nil || os.WriteFile(copied+".next", []byte("another program"), 0700) != nil {
+		t.Fatal("fixture")
+	}
+	c := exec.Command(copied, "-test.run", "^TestExecutableProofIdentifiesTheRunningImage$")
+	c.Env = append(os.Environ(), "GENESIS_EXECUTABLE_PROOF="+copied)
+	if out, e := c.CombinedOutput(); e != nil {
+		t.Fatal(string(out), e)
 	}
 }

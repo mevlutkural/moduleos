@@ -19,11 +19,7 @@ import (
 )
 
 func executableProof() (string, error) {
-	p, e := os.Executable()
-	if e != nil {
-		return "", proofError()
-	}
-	f, e := os.Open(p)
+	f, e := openExecutable()
 	if e != nil {
 		return "", proofError()
 	}

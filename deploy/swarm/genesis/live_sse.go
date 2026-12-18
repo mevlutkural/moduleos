@@ -117,7 +117,7 @@ func (c *liveCases) openStreamDuring(ctx, admission context.Context, a replayApp
 		}()
 		scanner := bufio.NewScanner(&labBody{ReadCloser: response.Body, remaining: 64 << 20})
 		scanner.Buffer(make([]byte, 4096), 8192)
-		event := ""
+		event, matched := "", false
 		for scanner.Scan() {
 			line := scanner.Text()
 			if line == "event: log" {
@@ -136,13 +136,15 @@ func (c *liveCases) openStreamDuring(ctx, admission context.Context, a replayApp
 					reason = "malformed"
 					return
 				}
-				if !seen && strings.Contains(payload.Message, "ops-"+c.o.Guard.RunID+"-a") {
+				matched = strings.Contains(payload.Message, "ops-"+c.o.Guard.RunID+"-a")
+			}
+			if line == "" {
+				// Only the blank line delivers the event to an SSE client.
+				if matched && !seen {
 					seen = true
 					first <- true
 				}
-			}
-			if line == "" {
-				event = ""
+				event, matched = "", false
 			}
 		}
 		if scanner.Err() != nil {
