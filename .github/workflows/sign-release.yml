@@ -1,0 +1,110 @@
+name: Sign release image
+
+# Signs the already published image that the qualification report on main names.
+# It builds and pushes no image. The certificate names this workflow, not a person.
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: Image index digest to sign (sha256:...). It must match the report.
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: sign-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sign:
+    name: Sign qualified image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      # Expressions ignore case, so this comparison is made in the shell.
+      - name: Require the main branch
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Run this workflow on main."
+            exit 1
+          fi
+      # A rerun keeps its old commit, so read the report from the current main.
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Read the qualified version and digest
+        id: qualified
+        env:
+          REQUESTED: ${{ inputs.digest }}
+        run: |
+          report=docs/control-plane/genesis-qualification.md
+          # The backticks below are Markdown in the report, not commands.
+          # shellcheck disable=SC2016
+          version="$(sed -nE 's/^\| Version \| `(v[0-9]+\.[0-9]+\.[0-9]+)` \|$/\1/p' "$report")"
+          # shellcheck disable=SC2016
+          digest="$(sed -nE 's/^\| OCI index \| `(sha256:[a-f0-9]{64})` \|$/\1/p' "$report")"
+          # More than one match would contain a line break and is refused too.
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::The report does not name exactly one version and one image digest."
+            exit 1
+          fi
+          # The input stays the same on a rerun, so a changed report cannot redirect it.
+          if [[ "$REQUESTED" != "$digest" ]]; then
+            echo "::error::The report names $digest, not the requested digest."
+            exit 1
+          fi
+          printf 'version=%s\ndigest=%s\n' "$version" "$digest" >>"$GITHUB_OUTPUT"
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Log in to the container registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Check that the published tag is the qualified image
+        env:
+          VERSION: ${{ steps.qualified.outputs.version }}
+          DIGEST: ${{ steps.qualified.outputs.digest }}
+        run: |
+          published="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          if [[ "$published" != "$DIGEST" ]]; then
+            echo "::error::$IMAGE:$VERSION is $published, but the report names $DIGEST."
+            exit 1
+          fi
+      - name: Sign and verify the image
+        env:
+          DIGEST: ${{ steps.qualified.outputs.digest }}
+          IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/sign-release.yml@refs/heads/main
+        run: |
+          verify() {
+            cosign verify "$IMAGE@$DIGEST" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          }
+          status=0
+          verify || status=$?
+          # Cosign exits with 10 when it finds no signature. Any other failure
+          # could hide an existing one, so it stops the job.
+          case "$status" in
+            0) echo "The image is already signed." ;;
+            10)
+              cosign sign --yes "$IMAGE@$DIGEST"
+              verify
+              ;;
+            *) exit "$status" ;;
+          esac
+      - name: Log out of the container registry
+        if: always()
+        run: docker logout ghcr.io
