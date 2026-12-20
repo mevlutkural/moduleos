@@ -51,7 +51,10 @@ jobs:
           REQUESTED: ${{ inputs.digest }}
         run: |
           report=docs/control-plane/genesis-qualification.md
+          # The backticks below are Markdown in the report, not commands.
+          # shellcheck disable=SC2016
           version="$(sed -nE 's/^\| Version \| `(v[0-9]+\.[0-9]+\.[0-9]+)` \|$/\1/p' "$report")"
+          # shellcheck disable=SC2016
           digest="$(sed -nE 's/^\| OCI index \| `(sha256:[a-f0-9]{64})` \|$/\1/p' "$report")"
           # More than one match would contain a line break and is refused too.
           if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
