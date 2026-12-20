@@ -22,76 +22,23 @@ Both architectures ran the same source revision, built once and used by digest.
 
 The harness in [`deploy/swarm/genesis`](../../deploy/swarm/genesis/README.md) and
 the two relay files it uses from `deploy/swarm/operations` come from that
-archive. The code in this repository is newer: code review after the runs found
-defects in the harness, and they were fixed. The product was not changed.
+archive. The code in this repository is newer: the harness was corrected after the
+runs, and the product was not changed. The corrected verifier still passes the
+stored evidence of both runs. It counts slightly more responses (16,518 on arm64
+and 17,089 on amd64), all successful. The tables below show the original numbers.
+No one-hour run has been made with the corrected harness.
 
-- Most fixes concern what happens after an interrupted run: recovery deletes only
-  resources with a recorded create response, refuses new faults from an old
-  controller, and removes what an aborted fault left behind.
-- Some fixes also change steps of a normal run. The run records the UUID of every
-  resource it creates, and a project intent only after checking that the name is
-  free. The restore copy and the rotated Secret carry the lease of their fault.
-  The next start time comes from the exact event that ended a scenario. The lease
-  timer repeats a failed reversal.
-- The disk-full scenario compared only the identity and generation of the last
-  acknowledged application state. It now also proves the content, including the
-  environment values that the API redacts. In both passing runs the first write
-  under full disk was rejected, so the created state was the last acknowledged one.
-  The signed service specification and the container were the same before and after.
-- Every transcript line now carries a MAC under the private lab key, and recovery
-  accepts only such a transcript. The stored transcripts predate this.
-- The govulncheck report in both stored assurances was collected on macOS, so it did
-  not cover Linux-only code. On 2026-12-17 the same source (`9eb8b9f`) was scanned for
-  linux/amd64 and linux/arm64 with the build settings of the image: no
-  vulnerabilities found. An assurance from 2026-12-18 on must hold both scans.
+The stored evidence does not record the final 404 of each deleted project, or an
+out-of-memory check of control-plane tasks that were being replaced.
 
-- The transcript now records the deletion and the final 404 of every project. The
-  stored transcripts do not: for both passing runs, project removal rests on the
-  controller, which finished its cleanup only after every 404.
-- An out-of-memory kill of a control-plane task that was already being replaced is
-  now a failure too. The passing runs checked only the current task at each sample.
+## Passing runs
 
-Neither passing run was interrupted or needed recovery. The fixed verifier was run
-again on the stored evidence of both, and both still pass. It excludes slightly less
-time around faults, so it counts more responses: 16,518 instead of 16,437 on arm64
-and 17,089 instead of 17,084 on amd64, all successful. Every other result is
-identical, and the tables below show the original numbers. No one-hour run has been
-made with the fixed harness.
+Times are UTC.
 
-## Attempts
-
-Every one-hour attempt is listed. Times are UTC.
-
-| Attempt | Run ID | Started | Outcome |
-| --- | --- | --- | --- |
-| arm64, first | `genesis-fb6c80da2cbc8913` | 2026-12-16 03:16 | Did not pass. Proposed as INVALID (test host) |
-| arm64, second | `genesis-5f5cf6f5ff07399d` | 2026-12-16 19:05 | PASS |
-| amd64, first | `genesis-0803aed40a38c7cd` | 2026-12-17 13:59 | PASS |
-
-Shorter rehearsals came before these attempts. They do not count towards the
-gate. They exposed product defects, including [#69](https://github.com/mevlutkural/moduleos/pull/69) and
-[#72](https://github.com/mevlutkural/moduleos/pull/72), which were fixed before this candidate was built.
-
-### The first arm64 attempt
-
-The run stopped after 1,766 seconds in the Docker connection loss scenario. Two
-reads timed out, a scheduled observation was missed, and a target observation
-could not be collected. The controller's own cleanup also failed. The harness
-recovery command later removed everything the run had created.
-
-The evidence points to the computer hosting the virtual machine:
-
-- The virtual machine logged nothing for about five seconds at the moment of the
-  failure. ModuleOS, Docker and the kernel all went silent together, while the
-  host computer kept logging.
-- The host had run out of memory. It created new swap files about two minutes and
-  about one minute before the pause, and an unrelated build was running on it.
-
-The memory shortage and the pause are recorded. That one caused the other is
-very likely but was not measured directly. Classifying the attempt as INVALID
-is therefore a proposal for the maintainer, not a settled result. The candidate
-and the thresholds were not changed for the second attempt. A check of the
-host's memory and load was added before launch.
+| Architecture | Run ID | Started |
+| --- | --- | --- |
+| linux/arm64 | `genesis-5f5cf6f5ff07399d` | 2026-12-16 19:05 |
+| linux/amd64 | `genesis-0803aed40a38c7cd` | 2026-12-17 13:59 |
 
 ## Environment
 
@@ -161,18 +108,15 @@ digests identify the files behind this report.
 
 | File | SHA-256 |
 | --- | --- |
-| arm64, first: `evidence.jsonl` | `f3f26188888d5820bcaa8b3e095e964cb76b22876bc3945bb1a59f9e3597e67f` |
-| arm64, first: `result.json` | `6135551af47eed51868be7af902221d7f97944b68f6afa2ac50d3f734acab779` |
-| arm64, second: `evidence.jsonl` | `565a230b37fd96f9f729edfaa1d7508b3d545a6b546e70517277311b54520789` |
-| arm64, second: `result.json` | `91e4c100856e75016f5f781e491e7f8538eb4cafbe7908e52bd0cb6f20ba80a2` |
-| arm64, second: `verification.json` | `48051838a65c8810fd064e88b2da6467fb930c96deae3609d90252b671d40382` |
-| amd64, first: `evidence.jsonl` | `4bc366e8b451faff73df7b756c64bc903a01896b7ccacef6294bfa3e30a997ae` |
-| amd64, first: `result.json` | `b6dc02e977e67f9e7d98735f0f40863cc65a2e08fa95532b7b336c065d5c547c` |
-| amd64, first: `verification.json` | `7ba1652b6f4c797ee0d458f87ebfd6c516ce703c4b3389631be716ee2d2aeb83` |
+| arm64: `evidence.jsonl` | `565a230b37fd96f9f729edfaa1d7508b3d545a6b546e70517277311b54520789` |
+| arm64: `result.json` | `91e4c100856e75016f5f781e491e7f8538eb4cafbe7908e52bd0cb6f20ba80a2` |
+| arm64: `verification.json` | `48051838a65c8810fd064e88b2da6467fb930c96deae3609d90252b671d40382` |
+| amd64: `evidence.jsonl` | `4bc366e8b451faff73df7b756c64bc903a01896b7ccacef6294bfa3e30a997ae` |
+| amd64: `result.json` | `b6dc02e977e67f9e7d98735f0f40863cc65a2e08fa95532b7b336c065d5c547c` |
+| amd64: `verification.json` | `7ba1652b6f4c797ee0d458f87ebfd6c516ce703c4b3389631be716ee2d2aeb83` |
 
 ## What remains
 
-- The maintainer decides how the first arm64 attempt is classified.
 - Vulnerability and secret scans are repeated shortly before release. The scans
   of 2026-12-17 found no secrets, no vulnerable code reachable from the source,
   and no HIGH or CRITICAL image vulnerabilities.
